@@ -6,9 +6,10 @@
  * <style>). Those never appear in the server-rendered HTML, so the PHP output
  * buffer can't see them. This script:
  *
- *   1. Intercepts provider stylesheet <link>s before they enter the DOM and
- *      neutralises them (so the render-blocking Google request is prevented),
- *   2. Reports the URLs to the server, which self-hosts them on the next render.
+ *   1. Reports the URLs to the server, which self-hosts them for this page,
+ *   2. From then on intercepts those same <link>s before they enter the DOM and
+ *      neutralises them (so the render-blocking Google request is prevented).
+ *      Until a font is hosted its link is left to load.
  *
  * After the first visit the fonts are hosted locally, so the consolidated local
  * stylesheet covers them and the remote request is gone for everyone.
@@ -25,6 +26,16 @@
 	// intentionally excluded from async blocking.
 	var HOSTS = [ 'fonts.googleapis.com', 'fonts-api.wp.com' ];
 	var found = {};
+	var hosted = {};
+
+	// One spelling per address: no scheme, decoded.
+	function key( url ) {
+		url = url.replace( /^(https?:)?\/\//i, '' ).replace( /\+/g, ' ' );
+		try { url = decodeURIComponent( url ); } catch ( e ) {}
+		return url;
+	}
+
+	( CFG.hosted || [] ).forEach( function ( url ) { hosted[ key( url ) ] = true; } );
 
 	function isProviderCss( url ) {
 		if ( ! url || typeof url !== 'string' ) {
@@ -46,12 +57,16 @@
 		schedule();
 	}
 
-	// Neutralise a provider <link> so the browser never fetches it.
+	// Neutralise a provider <link> this page has a local copy of, so the browser
+	// never fetches it. Any other is only reported.
 	function neutralise( node ) {
 		try {
 			var href = node.getAttribute ? node.getAttribute( 'href' ) : node.href;
 			if ( node.tagName === 'LINK' && isProviderCss( href ) ) {
-				record( href );
+				if ( ! hosted[ key( href ) ] ) {
+					record( href );
+					return false;
+				}
 				// Prevent the fetch: blank rel/href + mark inert.
 				node.setAttribute( 'data-easyfonts-async', '1' );
 				node.setAttribute( 'media', 'max-width:1px' );
@@ -131,7 +146,7 @@
 			return;
 		}
 
-		var payload = JSON.stringify( { urls: urls } );
+		var payload = JSON.stringify( { urls: urls, route: CFG.route, sig: CFG.sig } );
 		// The cache-safe token alone (2.0.4) — an expired nonce from a cached
 		// page makes WordPress reject the request before it reaches us.
 		var url = CFG.endpoint + ( CFG.endpoint.indexOf( '?' ) === -1 ? '?' : '&' ) + ( CFG.token

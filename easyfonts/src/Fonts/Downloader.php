@@ -15,9 +15,9 @@ defined( 'ABSPATH' ) || exit;
 class Downloader {
 
 	/**
-	 * Whether remote font-binary downloads are allowed in the current request.
-	 * Set to false during a normal visitor render (so the page is never blocked
-	 * by synchronous downloads); true during admin/CLI/warm (probe) requests.
+	 * Whether the network may be used in the current request, for stylesheets
+	 * and font binaries. False during a normal visitor render (so the page is
+	 * never blocked by synchronous downloads); true during admin/CLI/warm (probe) requests.
 	 *
 	 * @var bool
 	 */
@@ -48,33 +48,6 @@ class Downloader {
 	const UA_WOFF2 = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:124.0) Gecko/20100101 Firefox/124.0';
 
 	/**
-	 * Transient value marking a recently-failed CSS fetch (negative cache).
-	 */
-	const FAIL_MARKER = '__easyfonts_fetch_failed__';
-
-	/**
-	 * Old UA that makes the API return TTF (used for metric extraction only).
-	 */
-	const UA_TTF = 'Mozilla/5.0 (Windows NT 6.1; rv:27.0) Gecko/20100101 Firefox/27.0';
-
-	/**
-	 * Content-Type => extension.
-	 */
-	const MIME = array(
-		'font/woff2'                    => 'woff2',
-		'application/font-woff2'        => 'woff2',
-		'font/woff'                     => 'woff',
-		'application/font-woff'         => 'woff',
-		'font/ttf'                      => 'ttf',
-		'application/x-font-ttf'        => 'ttf',
-		'font/sfnt'                     => 'ttf',
-		'application/font-sfnt'         => 'ttf',
-		'font/otf'                      => 'otf',
-		'application/x-font-opentype'   => 'otf',
-		'application/vnd.ms-fontobject' => 'eot',
-	);
-
-	/**
 	 * SSRF guard for stylesheet fetches. Unlike font binaries (locked to a
 	 * provider allow-list), CSS may legitimately be fetched from ANY public host
 	 * — that's how fonts hidden in third-party/CDN stylesheets are detected. So
@@ -100,7 +73,7 @@ class Downloader {
 
 		$parts  = wp_parse_url( $url );
 		$scheme = strtolower( (string) ( $parts['scheme'] ?? '' ) );
-		$host   = (string) ( $parts['host'] ?? '' );
+		$host   = trim( (string) ( $parts['host'] ?? '' ), '[]' ); // [::1] → ::1.
 
 		if ( ( 'http' !== $scheme && 'https' !== $scheme ) || '' === $host ) {
 			return false;
@@ -138,8 +111,16 @@ class Downloader {
 		}
 
 		foreach ( $ips as $ip ) {
-			if ( ! filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
-				return false; // private / reserved / loopback / link-local.
+			// An IPv4 address written as IPv6 (::ffff:127.0.0.1) is that address.
+			$bin = @inet_pton( $ip ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+
+			if ( is_string( $bin ) && 16 === strlen( $bin ) && in_array( substr( $bin, 0, 12 ), array( str_repeat( "\0", 10 ) . "\xff\xff", str_repeat( "\0", 12 ), "\0\x64\xff\x9b" . str_repeat( "\0", 8 ) ), true ) ) {
+				$ip = (string) inet_ntop( substr( $bin, 12 ) );
+			}
+
+			if ( ! filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE )
+				|| preg_match( '/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./', $ip ) ) {
+				return false; // private / reserved / loopback / link-local / shared (100.64/10).
 			}
 		}
 
@@ -147,28 +128,87 @@ class Downloader {
 	}
 
 	/**
-	 * Fetch CSS text from a font-provider URL.
+	 * GET a URL, following redirects by hand so that every hop passes the same
+	 * address check as the first. WordPress would follow them unchecked.
 	 *
-	 * @param string $url Stylesheet URL.
-	 * @return string|null
+	 * @param string   $url     URL.
+	 * @param array    $args    wp_remote_get() arguments.
+	 * @param callable $allowed fn(string $url): bool.
+	 * @return array|\WP_Error|null Response, or null when an address is refused.
 	 */
-	public function fetch_css( string $url ): ?string {
-		$url = \EasyFonts\Detect\Providers::normalize_url( $url );
+	private static function get( string $url, array $args, callable $allowed ) {
+		$args['redirection'] = 0;
 
-		// Cache the fetched CSS so font detection doesn't hit the network on every
-		// page render. Keyed by URL + cache-buster, so any settings/font change
-		// (which bumps the buster) transparently refreshes it.
-		$cache_key = 'easyfonts_css_' . md5( $url . '|' . \EasyFonts\Settings::buster() );
-		$cached    = get_transient( $cache_key );
+		for ( $hop = 0; $hop <= 3; $hop++ ) {
+			if ( ! $allowed( $url ) ) {
+				return null;
+			}
 
-		// Negative cache: a recently-failed fetch is not retried on every render,
-		// so a dead/blocked CSS host can never add its full timeout to each view.
-		if ( self::FAIL_MARKER === $cached ) {
-			return null;
+			$response = wp_remote_get( $url, $args );
+			$location = is_wp_error( $response ) ? '' : wp_remote_retrieve_header( $response, 'location' );
+			$location = is_array( $location ) ? (string) end( $location ) : (string) $location;
+
+			if ( '' === $location || ! in_array( (int) wp_remote_retrieve_response_code( $response ), array( 301, 302, 303, 307, 308 ), true ) ) {
+				return $response;
+			}
+
+			$url = \WP_Http::make_absolute_url( $location, $url );
 		}
 
-		if ( is_string( $cached ) && '' !== $cached ) {
-			return $cached;
+		return null;
+	}
+
+	/**
+	 * Did a visitor render need something that isn't stored yet? The output
+	 * buffer then starts a background warm, which may use the network.
+	 *
+	 * @var bool
+	 */
+	private static bool $pending = false;
+
+	/**
+	 * Read and reset the pending flag.
+	 *
+	 * @return bool
+	 */
+	public static function take_pending(): bool {
+		$pending       = self::$pending;
+		self::$pending = false;
+
+		return $pending;
+	}
+
+	/**
+	 * Was the last null from fetch_css() "not fetched yet" (a warm will get it),
+	 * as opposed to "the server didn't deliver it"?
+	 *
+	 * @var bool
+	 */
+	public bool $cold = false;
+
+	/**
+	 * CSS text of a remote stylesheet.
+	 *
+	 * A visitor render only ever reads the stored copy, so no page waits for
+	 * another server: a missing copy returns null and an old one is used as it
+	 * is, and both ask for a background warm, which fetches. A settings save
+	 * keeps stored copies; "Empty cache" drops them.
+	 *
+	 * @param string $url        Stylesheet URL.
+	 * @param bool   $fonts_only Store and return '' when the sheet loads no provider fonts.
+	 * @return string|null
+	 */
+	public function fetch_css( string $url, bool $fonts_only = false ): ?string {
+		$url    = \EasyFonts\Detect\Providers::normalize_url( $url );
+		$key    = 'easyfonts_css_' . md5( $url . '|' . (int) get_option( 'easyfonts_purged_at', 0 ) );
+		$stored = get_transient( $key );
+
+		$this->cold = false;
+
+		if ( ! is_array( $stored ) ) {
+			// Stored by 2.0.4, under a key that changed with every settings save.
+			$legacy = get_transient( 'easyfonts_css_' . md5( $url . '|' . \EasyFonts\Settings::buster() ) );
+			$stored = is_string( $legacy ) && false !== strpos( $legacy, '{' ) ? array( 'css' => $legacy, 'at' => 0 ) : array();
 		}
 
 		/**
@@ -177,14 +217,21 @@ class Downloader {
 		 * @param int $ttl Seconds.
 		 */
 		$fail_ttl = (int) apply_filters( 'easyfonts_css_fail_ttl', HOUR_IN_SECONDS );
+		$copy     = isset( $stored['css'] ) ? (string) $stored['css'] : null;
+		$age      = time() - (int) ( $stored['at'] ?? 0 );
 
-		// SSRF guard: never fetch a stylesheet from an internal/private address.
-		if ( ! self::is_public_url( $url ) ) {
-			set_transient( $cache_key, self::FAIL_MARKER, $fail_ttl );
-			return null;
+		// Still current — or failed so recently that asking again is pointless.
+		if ( ! empty( $stored['failed'] ) ? $age < $fail_ttl : ( null !== $copy && $age < WEEK_IN_SECONDS ) ) {
+			return $copy;
 		}
 
-		$response = wp_remote_get(
+		if ( ! self::$allow_fonts ) {
+			self::$pending = true;
+			$this->cold    = array() === $stored;
+			return $copy;
+		}
+
+		$response = self::get(
 			$url,
 			array(
 				/**
@@ -194,24 +241,72 @@ class Downloader {
 				 */
 				'timeout'    => (int) apply_filters( 'easyfonts_css_timeout', 10 ),
 				'user-agent' => apply_filters( 'easyfonts_css_user_agent', self::UA_WOFF2 ),
-			)
+			),
+			array( __CLASS__, 'is_public_url' )
 		);
 
-		if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
-			set_transient( $cache_key, self::FAIL_MARKER, $fail_ttl );
-			return null;
+		$ok   = null !== $response && ! is_wp_error( $response ) && 200 === (int) wp_remote_retrieve_response_code( $response );
+		$body = $ok ? (string) wp_remote_retrieve_body( $response ) : '';
+
+		// An error page sent with status 200 is a failure as well. A copy we
+		// already have stays in use.
+		if ( '' === $body || 0 === strpos( ltrim( $body ), '<' ) ) {
+			set_transient( $key, array( 'css' => $copy, 'at' => time(), 'failed' => 1 ), 2 * MONTH_IN_SECONDS );
+			return $copy;
 		}
 
-		$body = wp_remote_retrieve_body( $response );
-
-		if ( '' === $body ) {
-			set_transient( $cache_key, self::FAIL_MARKER, $fail_ttl );
-			return null;
+		if ( $fonts_only && ! \EasyFonts\Detect\Providers::mentioned_in( $body ) ) {
+			$body = '';
 		}
 
-		set_transient( $cache_key, $body, 7 * DAY_IN_SECONDS );
+		set_transient( $key, array( 'css' => $body, 'at' => time() ), 2 * MONTH_IN_SECONDS );
 
 		return $body;
+	}
+
+	/**
+	 * Did this font file fail to download? 'gone' = the server says it doesn't
+	 * exist, so browsers wouldn't get it either; 'retry' = some other failure;
+	 * '' = no failure known, or time to try again. A visitor render can't try,
+	 * so it keeps the last answer and asks for a warm.
+	 *
+	 * @param string $url Font file URL.
+	 * @return string
+	 */
+	public function font_failure( string $url ): string {
+		$known = get_transient( 'easyfonts_font_failures' );
+		$entry = is_array( $known ) ? ( $known[ md5( $url ) ] ?? null ) : null;
+
+		if ( ! is_array( $entry ) ) {
+			return '';
+		}
+
+		if ( $entry[1] <= time() ) {
+			if ( self::$allow_fonts ) {
+				return '';
+			}
+
+			self::$pending = true;
+		}
+
+		return (string) $entry[0];
+	}
+
+	/**
+	 * Remember a failed font download, so it isn't repeated on every warm.
+	 *
+	 * @param string $url  Font file URL.
+	 * @param string $kind 'gone' (a day) or 'retry' (an hour).
+	 * @return null
+	 */
+	private function fail_font( string $url, string $kind ) {
+		$known = get_transient( 'easyfonts_font_failures' );
+		$known = is_array( $known ) ? array_slice( $known, -199, null, true ) : array();
+
+		$known[ md5( $url ) ] = array( $kind, time() + ( 'gone' === $kind ? DAY_IN_SECONDS : HOUR_IN_SECONDS ) );
+		set_transient( 'easyfonts_font_failures', $known, WEEK_IN_SECONDS );
+
+		return null;
 	}
 
 	/**
@@ -237,36 +332,33 @@ class Downloader {
 		// (or the site's own origin). A crafted @font-face can otherwise point
 		// src at an internal address; this blocks that without affecting any
 		// legitimate Google/Bunny/wp.com font. Filterable for niche providers.
-		if ( ! self::host_allowed( $url ) ) {
-			return null;
-		}
-
-		$response = wp_remote_get(
+		$response = self::get(
 			$url,
 			array(
 				'timeout'    => 10,
 				'user-agent' => self::UA_WOFF2,
-			)
+			),
+			array( __CLASS__, 'host_allowed' )
 		);
 
-		if ( is_wp_error( $response ) ) {
-			return null;
+		if ( null === $response || is_wp_error( $response ) ) {
+			return $this->fail_font( $url, 'retry' );
 		}
 
 		$code = (int) wp_remote_retrieve_response_code( $response );
 
 		if ( $code < 200 || $code >= 300 ) {
-			return null;
+			return $this->fail_font( $url, 404 === $code || 410 === $code ? 'gone' : 'retry' );
 		}
 
-		$body = wp_remote_retrieve_body( $response );
+		// The bytes decide what it is: a firewall or login page can arrive with
+		// status 200 and a font's Content-Type.
+		$body = (string) wp_remote_retrieve_body( $response );
+		$ext  = self::font_ext( $body );
 
-		if ( '' === $body ) {
-			return null;
+		if ( '' === $ext ) {
+			return $this->fail_font( $url, 'retry' );
 		}
-
-		$ct  = strtolower( trim( explode( ';', (string) wp_remote_retrieve_header( $response, 'content-type' ) )[0] ) );
-		$ext = self::MIME[ $ct ] ?? $this->ext_from_url( $url );
 
 		$filename = $basename . '.' . $ext;
 
@@ -282,69 +374,53 @@ class Downloader {
 	}
 
 	/**
-	 * Fetch the raw bytes of a TTF copy of a Google Fonts family for metrics.
-	 * Returns the binary, never writes it to disk.
+	 * Font type from the first bytes of a file ('' = not a font).
 	 *
-	 * @param string $css_url Original CSS URL.
-	 * @return string|null
+	 * @param string $bytes File contents (the first 4 bytes are enough).
+	 * @return string
 	 */
-	public function fetch_ttf_bytes( string $css_url ): ?string {
-		$response = wp_remote_get(
-			$css_url,
-			array(
-				'timeout'    => 20,
-				'user-agent' => self::UA_TTF,
-			)
+	public static function font_ext( string $bytes ): string {
+		$map = array(
+			'wOF2'             => 'woff2',
+			'wOFF'             => 'woff',
+			"\x00\x01\x00\x00" => 'ttf',
+			'true'             => 'ttf',
+			'OTTO'             => 'otf',
 		);
 
-		if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
-			return null;
-		}
-
-		$css = wp_remote_retrieve_body( $response );
-
-		if ( ! preg_match( '/src\s*:\s*[^;]*?url\(\s*[\'"]?([^\'")]+\.(?:ttf|otf))[\'"]?\s*\)/i', $css, $m ) ) {
-			return null;
-		}
-
-		// The font URL comes out of fetched CSS — guard it the same way.
-		if ( ! self::is_public_url( $m[1] ) ) {
-			return null;
-		}
-
-		$font = wp_remote_get( $m[1], array( 'timeout' => 20 ) );
-
-		if ( is_wp_error( $font ) || 200 !== (int) wp_remote_retrieve_response_code( $font ) ) {
-			return null;
-		}
-
-		$bytes = wp_remote_retrieve_body( $font );
-
-		return '' === $bytes ? null : $bytes;
+		return $map[ substr( $bytes, 0, 4 ) ] ?? '';
 	}
 
 	/**
-	 * Fetch TTF bytes for a specific Google family/weight purely for metric
-	 * extraction. Source-independent: we construct a css2 request from the
-	 * family name, so it works whether the font came from a <link>, @import, or
-	 * an inline @font-face. Returns binary, never written to disk.
+	 * A small TrueType copy of a Google family, for reading its metrics: only
+	 * the characters we measure (`text=`), and no browser user agent, which
+	 * makes Google answer with TrueType. Never written to disk.
 	 *
 	 * @param string $family Family name (e.g. "Open Sans").
-	 * @param string $weight Representative numeric weight.
+	 * @param string $weight Weight to measure.
 	 * @return string|null
 	 */
 	public function fetch_family_ttf( string $family, string $weight = '400' ): ?string {
-		$weight = (string) absint( $weight );
+		$url = 'https://fonts.googleapis.com/css2?family=' . str_replace( '%20', '+', rawurlencode( $family ) )
+			. ':wght@' . max( 1, absint( $weight ) ) . '&text=' . rawurlencode( count_chars( \EasyFonts\Parser\FontMetricsReader::SAMPLE, 3 ) );
+		$args = array(
+			'timeout'    => 10,
+			'user-agent' => 'EasyFonts',
+		);
+		$ok   = static function ( $response ) {
+			return null !== $response && ! is_wp_error( $response ) && 200 === (int) wp_remote_retrieve_response_code( $response );
+		};
 
-		if ( '' === $weight || '0' === $weight ) {
-			$weight = '400';
+		$response = self::get( $url, $args, array( __CLASS__, 'host_allowed' ) );
+
+		if ( ! $ok( $response ) || ! preg_match( '/url\(\s*[\'"]?([^\'")]+)/i', (string) wp_remote_retrieve_body( $response ), $m ) ) {
+			return null;
 		}
 
-		$url = 'https://fonts.googleapis.com/css2?family='
-			. rawurlencode( $family ) . ':wght@' . $weight . '&display=swap';
-		$url = str_replace( '%20', '+', $url );
+		$response = self::get( $m[1], $args, array( __CLASS__, 'host_allowed' ) );
+		$bytes    = $ok( $response ) ? (string) wp_remote_retrieve_body( $response ) : '';
 
-		return $this->fetch_ttf_bytes( $url );
+		return '' === $bytes ? null : $bytes;
 	}
 
 	/**
@@ -354,10 +430,10 @@ class Downloader {
 	 * @param string $url Absolute URL.
 	 * @return bool
 	 */
-	private static function host_allowed( string $url ): bool {
+	public static function host_allowed( string $url ): bool {
 		$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
 
-		if ( '' === $host ) {
+		if ( '' === $host || ! in_array( wp_parse_url( $url, PHP_URL_SCHEME ), array( 'http', 'https' ), true ) ) {
 			return false;
 		}
 
@@ -401,17 +477,5 @@ class Downloader {
 		}
 
 		return false;
-	}
-
-	/**
-	 * Guess an extension from a URL path.
-	 *
-	 * @param string $url URL.
-	 * @return string
-	 */
-	private function ext_from_url( string $url ): string {
-		$ext = strtolower( (string) pathinfo( (string) wp_parse_url( $url, PHP_URL_PATH ), PATHINFO_EXTENSION ) );
-
-		return in_array( $ext, array( 'woff2', 'woff', 'ttf', 'otf', 'eot' ), true ) ? $ext : 'woff2';
 	}
 }

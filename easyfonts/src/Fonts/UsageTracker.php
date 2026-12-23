@@ -42,21 +42,27 @@ class UsageTracker {
 	 * identified (usage rows, beacon decisions, warm locks), so the server
 	 * buffer and the browser beacon always agree on one key per page — and
 	 * volatile params (cache-busters like efbust, the easyfonts_probe key,
-	 * builder flags, tracking params) can never mint duplicate rows.
+	 * builder flags, tracking params) can never mint duplicate rows. Kept
+	 * percent-encoded (a non-Latin address is "/%d0%bf…"), in one letter case.
 	 *
 	 * @param string $url Absolute or relative URL.
 	 * @return string Path beginning with '/', never empty.
 	 */
 	public static function route_for( string $url ): string {
+		$url  = (string) preg_replace( '#^//+#', '/', $url ); // "//x/y" is a path here, not a host.
 		$path = (string) wp_parse_url( $url, PHP_URL_PATH );
-
-		if ( '' === $path ) {
-			return '/';
-		}
+		$path = (string) preg_replace_callback(
+			'/%[0-9a-f]{2}|[^\x21-\x7E]/i',
+			static function ( $m ) {
+				return strtolower( 1 === strlen( $m[0] ) ? rawurlencode( $m[0] ) : $m[0] );
+			},
+			$path
+		);
 
 		// Guarantee a canonical leading slash — malformed input (e.g. a bare
 		// scheme string) must never mint a route outside the path namespace.
-		return '/' === $path[0] ? $path : '/' . $path;
+		// Capped to what the column holds.
+		return substr( '/' . ltrim( $path, '/' ), 0, 480 );
 	}
 
 	/**
@@ -65,7 +71,21 @@ class UsageTracker {
 	 * @return string
 	 */
 	public static function current_route(): string {
-		return self::route_for( home_url( add_query_arg( array() ) ) );
+		return self::route_for( (string) wp_unslash( $_SERVER['REQUEST_URI'] ?? '/' ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- reduced to a path by route_for().
+	}
+
+	/**
+	 * Has the server itself hosted fonts on this route? Only such a page has
+	 * anything to measure, so reports for any other address are ignored.
+	 *
+	 * @param string $route Canonical route.
+	 * @return bool
+	 */
+	public function is_known_route( string $route ): bool {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		return (bool) $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$this->usage_table()} WHERE page_url = %s LIMIT 1", $route ) );
 	}
 
 	/**
@@ -140,7 +160,7 @@ class UsageTracker {
 			// counts one "miss" toward the scope-out corroboration threshold.
 			$miss = ( 'beacon' === $row['origin'] && 0 === $row['rendered'] ) ? 1 : 0;
 
-			$placeholders[] = '(%s,%s,%d,%s,%s,%s,%s,%d,%d,1,%d,%s)';
+			$placeholders[] = '(%s,%s,%d,%s,%s,%s,%s,%d,%d,1,%d,%s,NULLIF(%s,\'\'),NULLIF(%s,\'\'),NULLIF(%s,\'\'))';
 			array_push(
 				$args,
 				$row['key'],
@@ -153,25 +173,51 @@ class UsageTracker {
 				$row['rendered'],
 				$row['above_fold'],
 				$miss,
-				$now
+				$now,
+				$row['rendered'] ? $now : '',
+				$row['above_fold'] ? $now : '',
+				$miss ? $now : ''
 			);
 		}
 
-		$alias = $this->dup_alias();
+		// A font counts as used, and as above the fold, for a week after a browser
+		// last saw it so: phones and desktops, or two visits to a page that varies,
+		// disagree without either being wrong. Columns of the existing row carry
+		// the table name; bare names are ambiguous next to MySQL's row alias.
+		$week    = gmdate( 'Y-m-d H:i:s', time() - WEEK_IN_SECONDS );
+		$alias   = $this->dup_alias();
+		$seen    = $this->dup( 'rendered' );
+		$now_new = $this->dup( 'last_seen' );
+		$beacon  = $this->dup( 'origin' ) . " = 'beacon'";
+		$miss    = "({$beacon} AND {$seen} = 0 AND ({$table}.missed_at IS NULL OR {$table}.missed_at < %s))";
+		$hour    = gmdate( 'Y-m-d H:i:s', time() - HOUR_IN_SECONDS + MINUTE_IN_SECONDS );
+
+		array_push( $args, $hour, $hour, $week, $week );
 
 		$sql = "INSERT INTO {$table}
-				(usage_key, page_url, page_id, family, weight, style, origin, rendered, above_fold, hits, beacon_misses, last_seen)
+				(usage_key, page_url, page_id, family, weight, style, origin, rendered, above_fold, hits, beacon_misses, last_seen, rendered_at, above_at, missed_at)
 			 VALUES " . implode( ',', $placeholders ) . "{$alias}
 			 ON DUPLICATE KEY UPDATE
-				hits       = hits + 1,
-				rendered   = GREATEST(rendered, {$this->dup( 'rendered' )}),
-				above_fold = GREATEST(above_fold, {$this->dup( 'above_fold' )}),
-				origin     = {$this->dup( 'origin' )},
+				hits       = {$table}.hits + 1,
 				beacon_misses = CASE
-					WHEN {$this->dup( 'origin' )} = 'beacon' AND {$this->dup( 'rendered' )} = 1 THEN 0
-					WHEN {$this->dup( 'origin' )} = 'beacon' AND {$this->dup( 'rendered' )} = 0 THEN beacon_misses + 1
-					ELSE beacon_misses
+					WHEN {$seen} = 1 THEN 0
+					WHEN {$miss} THEN LEAST({$table}.beacon_misses + 1, 1000)
+					ELSE {$table}.beacon_misses
 				END,
+				missed_at  = CASE WHEN {$miss} THEN {$now_new} ELSE {$table}.missed_at END,
+				rendered   = CASE
+					WHEN {$seen} = 1 THEN 1
+					WHEN {$beacon} AND ({$table}.rendered_at IS NULL OR {$table}.rendered_at < %s) THEN 0
+					ELSE {$table}.rendered
+				END,
+				rendered_at = CASE WHEN {$seen} = 1 THEN {$now_new} ELSE {$table}.rendered_at END,
+				above_fold = CASE
+					WHEN {$this->dup( 'above_fold' )} = 1 THEN 1
+					WHEN {$beacon} AND ({$table}.above_at IS NULL OR {$table}.above_at < %s) THEN 0
+					ELSE {$table}.above_fold
+				END,
+				above_at   = CASE WHEN {$this->dup( 'above_fold' )} = 1 THEN {$now_new} ELSE {$table}.above_at END,
+				origin     = CASE WHEN {$beacon} THEN 'beacon' ELSE {$table}.origin END,
 				last_seen  = {$this->dup( 'last_seen' )}";
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
@@ -253,18 +299,23 @@ class UsageTracker {
 		// never saw it render. A family that hasn't been beacon-measured yet
 		// (e.g. a font just added/replaced in the Customizer) is NEVER scoped
 		// out — it loads normally until a beacon has had a chance to judge it.
-		// Grouped per face (still one query); folded per family below.
+		// Grouped per face (still one query); folded per family below. What no
+		// browser has confirmed for a month no longer counts.
+		$month = gmdate( 'Y-m-d H:i:s', time() - 30 * DAY_IN_SECONDS );
+
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
 				"SELECT family, weight, style,
-					MAX(rendered) AS rnd,
-					MAX(CASE WHEN rendered = 1 THEN above_fold ELSE 0 END) AS af,
+					MAX(CASE WHEN rendered = 1 AND rendered_at >= %s THEN 1 ELSE 0 END) AS rnd,
+					MAX(CASE WHEN rendered = 1 AND above_fold = 1 AND above_at >= %s THEN 1 ELSE 0 END) AS af,
 					MAX(CASE WHEN origin = 'beacon' THEN 1 ELSE 0 END) AS beaconed,
 					MAX(beacon_misses) AS misses
 				 FROM {$this->usage_table()}
 				 WHERE page_url = %s
 				 GROUP BY family, weight, style",
+				$month,
+				$month,
 				$route
 			),
 			ARRAY_A
@@ -290,9 +341,9 @@ class UsageTracker {
 
 		/**
 		 * Consistent beacon measurements required before a never-rendered
-		 * family is scoped off a page. Corroboration means one bad or forged
-		 * report can't remove a font (beacons are throttled hourly, so this is
-		 * also a minimum observation window).
+		 * family is scoped off a page. Counted at most once an hour, so this is
+		 * also a minimum observation window — and a single report that saw the
+		 * font in use, at any time in between or later, overrules them all.
 		 *
 		 * @param int $min
 		 */
@@ -372,6 +423,15 @@ class UsageTracker {
 			ARRAY_A
 		);
 
+		// Only fonts this site hosts can be preloaded.
+		$hosted = array_change_key_case( ( new Registry() )->faces() );
+		$rows   = array_filter(
+			(array) $rows,
+			static function ( $r ) use ( $hosted ) {
+				return isset( $hosted[ strtolower( (string) $r['family'] ) ] );
+			}
+		);
+
 		$faces = array();
 		$below = array();
 
@@ -449,42 +509,6 @@ class UsageTracker {
 	}
 
 	/**
-	 * Get the decision for a route + device (falls back to 'any').
-	 *
-	 * @param string $route  Path.
-	 * @param string $device Device.
-	 * @return array{preload:array,unload:array}
-	 */
-	public function get_decision( string $route, string $device ): array {
-		global $wpdb;
-
-		$empty = array(
-			'preload' => array(),
-			'unload'  => array(),
-		);
-
-		foreach ( array( $device, 'any' ) as $dev ) {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery
-			$row = $wpdb->get_row(
-				$wpdb->prepare(
-					"SELECT preload, unload FROM {$this->decisions_table()} WHERE route_key = %s",
-					sha1( $route . '|' . $dev )
-				),
-				ARRAY_A
-			);
-
-			if ( $row ) {
-				return array(
-					'preload' => json_decode( (string) $row['preload'], true ) ?: array(),
-					'unload'  => json_decode( (string) $row['unload'], true ) ?: array(),
-				);
-			}
-		}
-
-		return $empty;
-	}
-
-	/**
 	 * Aggregated usage summary (one row per family) for the dashboard.
 	 *
 	 * @return array<int,array<string,mixed>>
@@ -512,21 +536,25 @@ class UsageTracker {
 	}
 
 	/**
-	 * Families that were loaded but never observed rendering (cleanup candidates).
+	 * Does a report say that a font is in use here which earlier reports called
+	 * unused? Then it must be heard at once, throttle or not: whoever sent the
+	 * earlier ones, a page never goes on without a font a visitor's browser uses.
 	 *
-	 * @return string[]
+	 * @param string   $route    Canonical route.
+	 * @param string[] $families Families the report saw rendering.
+	 * @return bool
 	 */
-	public function never_rendered_families(): array {
+	public function contradicts_misses( string $route, array $families ): bool {
 		global $wpdb;
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
-		$rows = $wpdb->get_col(
-			"SELECT family FROM {$this->usage_table()}
-			 GROUP BY family
-			 HAVING MAX(rendered) = 0"
-		);
+		if ( empty( $families ) ) {
+			return false;
+		}
 
-		return $rows ?: array();
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$unused = $wpdb->get_col( $wpdb->prepare( "SELECT family FROM {$this->usage_table()} WHERE page_url = %s GROUP BY family HAVING MAX(rendered) = 0 AND MAX(beacon_misses) > 0", $route ) );
+
+		return array() !== array_intersect( array_map( 'strtolower', (array) $unused ), array_map( 'strtolower', $families ) );
 	}
 
 	/**
@@ -682,7 +710,10 @@ class UsageTracker {
 			$info       = method_exists( $wpdb, 'db_server_info' ) ? (string) $wpdb->db_server_info() : '';
 			$is_mariadb = false !== stripos( $info, 'mariadb' );
 
-			$use = ! $is_mariadb && '' !== $info && version_compare( (string) $wpdb->db_version(), '8.0.19', '>=' );
+			// WordPress on SQLite reports a MySQL 8 version but only knows VALUES().
+			$is_sqlite = defined( 'DB_ENGINE' ) && 'sqlite' === DB_ENGINE;
+
+			$use = ! $is_mariadb && ! $is_sqlite && '' !== $info && version_compare( (string) $wpdb->db_version(), '8.0.19', '>=' );
 		}
 
 		return $use;

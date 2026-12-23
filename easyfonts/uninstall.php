@@ -57,6 +57,7 @@ function easyfonts_purge_site(): void {
 			'easyfonts_global_preload',
 			'easyfonts_async_urls',
 			'easyfonts_warm_key',
+			'easyfonts_purged_at',
 		) as $option
 	) {
 		delete_option( $option );
@@ -64,6 +65,8 @@ function easyfonts_purge_site(): void {
 
 	delete_transient( 'easyfonts_schema_checked' );
 	delete_transient( 'easyfonts_metrics_lock' );
+	delete_transient( 'easyfonts_font_failures' );
+	delete_transient( 'easyfonts_metrics_tried' );
 
 	// Purge the cache directory.
 	$upload = wp_upload_dir();

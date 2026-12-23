@@ -37,7 +37,7 @@ class Diagnostics {
 				'version'      => EASYFONTS_VERSION,
 				'db_version'   => get_option( 'easyfonts_db_version', '' ),
 				'cache_dir'    => EASYFONTS_CACHE_DIR,
-				'cache_writable' => is_writable( dirname( EASYFONTS_CACHE_DIR ) ),
+				'cache_writable' => wp_is_writable( dirname( EASYFONTS_CACHE_DIR ) ),
 			),
 			'environment' => array(
 				'wp'           => $wp_version,

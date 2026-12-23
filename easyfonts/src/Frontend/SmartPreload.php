@@ -217,15 +217,33 @@ class SmartPreload {
 
 	/**
 	 * The subset the page's text is set in, from its locale: the one file per
-	 * face worth preloading. Latin-script languages — and Chinese/Japanese,
-	 * which Google slices into numbered ranges instead — keep 'latin'; a face
+	 * face worth preloading. Latin-script languages — and Chinese, Japanese
+	 * and Korean, which Google slices into numbered ranges instead — keep 'latin'; a face
 	 * whose family lacks the subset falls back to latin in the lookup.
 	 *
 	 * @return string
 	 */
 	private static function page_subset(): string {
 		$locale = (string) get_locale();
-		$lang   = strtolower( (string) strtok( $locale, '_-' ) );
+
+		/**
+		 * Subset to preload on this page (Google subset name, e.g. 'latin',
+		 * 'cyrillic', 'greek').
+		 *
+		 * @param string $subset Subset derived from the locale.
+		 * @param string $locale Locale.
+		 */
+		return (string) apply_filters( 'easyfonts_preload_subset', self::subset_for( $locale ), $locale );
+	}
+
+	/**
+	 * Google's name for the script a language is written in.
+	 *
+	 * @param string $locale Locale.
+	 * @return string
+	 */
+	public static function subset_for( string $locale ): string {
+		$lang = strtolower( (string) strtok( $locale, '_-' ) );
 
 		$map = array(
 			'ru'  => 'cyrillic',
@@ -269,17 +287,10 @@ class SmartPreload {
 			'km'  => 'khmer',
 			'my'  => 'myanmar',
 			'bo'  => 'tibetan',
-			'ko'  => 'korean',
+			'vi'  => 'vietnamese',
 		);
 
-		/**
-		 * Subset to preload on this page (Google subset name, e.g. 'latin',
-		 * 'cyrillic', 'greek').
-		 *
-		 * @param string $subset Subset derived from the locale.
-		 * @param string $locale Locale.
-		 */
-		return (string) apply_filters( 'easyfonts_preload_subset', $map[ $lang ] ?? 'latin', $locale );
+		return $map[ $lang ] ?? 'latin';
 	}
 
 	/**

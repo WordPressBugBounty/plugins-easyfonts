@@ -72,18 +72,6 @@ class Settings {
 	}
 
 	/**
-	 * Has a detector been learned as "active" for this site?
-	 *
-	 * @param string $detector Detector id.
-	 * @return bool
-	 */
-	public static function detector_active( string $detector ): bool {
-		$detectors = (array) self::get( 'detectors', array() );
-
-		return in_array( $detector, $detectors, true );
-	}
-
-	/**
 	 * Mark a detector active (Auto-Config self-learning). Persists only on change.
 	 *
 	 * @param string $detector Detector id.
@@ -146,6 +134,17 @@ class Settings {
 	 */
 	public static function beacon_token(): string {
 		return hash_hmac( 'sha256', 'easyfonts-beacon-v1', wp_salt( 'nonce' ) );
+	}
+
+	/**
+	 * Proof that this site rendered a page at this address, printed into the
+	 * page and checked when it reports back.
+	 *
+	 * @param string $route Canonical route.
+	 * @return string
+	 */
+	public static function route_signature( string $route ): string {
+		return hash_hmac( 'sha256', 'easyfonts-route|' . $route, wp_salt( 'nonce' ) );
 	}
 
 	/**

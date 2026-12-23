@@ -11,6 +11,8 @@ namespace EasyFonts\Detect;
 
 use EasyFonts\Fonts\Downloader;
 
+use EasyFonts\Parser\FontFaceParser;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -19,28 +21,13 @@ defined( 'ABSPATH' ) || exit;
 class StylesheetFetcher {
 
 	/**
-	 * Already-processed URLs this request (avoids duplicate work).
-	 *
-	 * @var array<string,bool>
-	 */
-	private array $seen = array();
-
-	/**
 	 * Read a same-origin stylesheet from disk.
 	 *
 	 * @param string $url Absolute or root-relative URL.
 	 * @return string|null
 	 */
 	public function read_local( string $url ): ?string {
-		$url = $this->normalize( $url );
-
-		if ( isset( $this->seen[ $url ] ) ) {
-			return null;
-		}
-
-		$this->seen[ $url ] = true;
-
-		$path = $this->url_to_path( $url );
+		$path = $this->url_to_path( $this->normalize( $url ) );
 
 		if ( null === $path || ! is_file( $path ) ) {
 			return null;
@@ -52,22 +39,15 @@ class StylesheetFetcher {
 	}
 
 	/**
-	 * Fetch an external stylesheet over HTTP (once).
+	 * Read an external stylesheet (from cache on a visitor render). '' when it
+	 * loads no provider fonts.
 	 *
 	 * @param string     $url        URL.
 	 * @param Downloader $downloader Downloader.
 	 * @return string|null
 	 */
 	public function read_external( string $url, Downloader $downloader ): ?string {
-		$url = $this->normalize( $url );
-
-		if ( isset( $this->seen[ $url ] ) ) {
-			return null;
-		}
-
-		$this->seen[ $url ] = true;
-
-		return $downloader->fetch_css( $url );
+		return $downloader->fetch_css( $this->normalize( $url ), true );
 	}
 
 	/**
@@ -97,6 +77,53 @@ class StylesheetFetcher {
 		}
 
 		return false;
+	}
+
+	/**
+	 * Absolutize relative url() references against a base URL so a cleaned copy
+	 * served from /uploads/easyfonts/ still resolves theme assets correctly.
+	 *
+	 * @param string $css      CSS.
+	 * @param string $base_url Base URL of the original file.
+	 * @return string
+	 */
+	public function absolutize_urls( string $css, string $base_url ): string {
+		// Quoted @import "file.css" first; url() is handled below.
+		foreach ( array_reverse( ( new FontFaceParser() )->imports( $css ) ) as $import ) {
+			if ( ! preg_match( '/^@import\s*url\(/i', $import['full'] ) ) {
+				$css = substr_replace( $css, Providers::normalize_url( $import['url'], $base_url ), $import['url_start'], strlen( $import['url'] ) );
+			}
+		}
+
+		$out = preg_replace_callback(
+			'/url\(\s*([\'"]?)([^\'")]+)\1\s*\)/i',
+			function ( $m ) use ( $base_url ) {
+				$url = trim( $m[2] );
+
+				// Already absolute, data:, or a #fragment of the page.
+				if ( '' === $url || '#' === $url[0] || 0 === strpos( $url, '%23' ) || 0 === strpos( $url, '//' ) || preg_match( '/^[a-z][a-z0-9+.\-]*:/i', $url ) ) {
+					return $m[0];
+				}
+
+				return "url('" . Providers::normalize_url( $url, $base_url ) . "')";
+			},
+			$css
+		);
+
+		return is_string( $out ) ? $out : $css;
+	}
+
+	/**
+	 * What changes when a same-origin stylesheet does (path, time and size), or
+	 * '' when it isn't a readable local file.
+	 *
+	 * @param string $url URL.
+	 * @return string
+	 */
+	public function fingerprint( string $url ): string {
+		$path = $this->url_to_path( $this->normalize( $url ) );
+
+		return $path && is_file( $path ) ? $path . '|' . filemtime( $path ) . '|' . filesize( $path ) : '';
 	}
 
 	/**
@@ -155,7 +182,7 @@ class StylesheetFetcher {
 		}
 
 		if ( str_starts_with( $url, '/' ) ) {
-			return home_url( $url );
+			return Providers::origin( home_url() ) . $url;
 		}
 
 		return $url;

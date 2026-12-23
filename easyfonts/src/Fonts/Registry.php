@@ -114,6 +114,15 @@ class Registry {
 		} else {
 			$row['created_at'] = current_time( 'mysql' );
 			$formats[]         = '%s';
+
+			// A new variant of something the user switched off starts switched off.
+			if ( isset( $data['is_enabled'] ) && ! $data['is_enabled'] ) {
+				$row['is_enabled']    = 0;
+				$row['load_user_set'] = 1;
+				$formats[]            = '%d';
+				$formats[]            = '%d';
+			}
+
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 			$wpdb->insert( $table, $row, $formats );
 
@@ -121,8 +130,8 @@ class Registry {
 			// between our SELECT and INSERT. Fall back to an update so the
 			// write still lands instead of surfacing a spurious error.
 			if ( ! empty( $wpdb->last_error ) && false !== stripos( $wpdb->last_error, 'duplicate' ) ) {
-				unset( $row['created_at'] );
-				array_pop( $formats );
+				unset( $row['created_at'], $row['is_enabled'], $row['load_user_set'] );
+				$formats = array_slice( $formats, 0, count( $row ) );
 
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 				$winner = $wpdb->get_var(
@@ -147,18 +156,56 @@ class Registry {
 	}
 
 	/**
-	 * Variant keys that the user has disabled (is_enabled = 0). The consolidator
-	 * consults this to skip those variants when building the stylesheet.
+	 * What the user switched off, by lowercased family and by
+	 * 'family|weight|style'. The consolidator skips these. A whole family counts
+	 * as off when each of its faces is, so a weight or script that shows up later
+	 * stays off with the rest.
 	 *
-	 * @return array<string,bool> Map of variant_key => true.
+	 * @return array{families:array<string,bool>,faces:array<string,bool>}
 	 */
-	public function disabled_keys(): array {
+	public function switched_off(): array {
 		global $wpdb;
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
-		$keys = $wpdb->get_col( "SELECT variant_key FROM {$this->table()} WHERE is_enabled = 0" );
+		$rows = $wpdb->get_results( "SELECT family, weight, style, MIN(is_enabled) AS enabled FROM {$this->table()} GROUP BY family, weight, style", ARRAY_A );
+		$out  = array(
+			'families' => array(),
+			'faces'    => array(),
+		);
+		$on   = array();
 
-		return $keys ? array_fill_keys( $keys, true ) : array();
+		foreach ( (array) $rows as $r ) {
+			$family = strtolower( (string) $r['family'] );
+
+			if ( (int) $r['enabled'] ) {
+				$on[ $family ] = true;
+			} else {
+				$out['families'][ $family ] = true;
+				$out['faces'][ $family . '|' . $r['weight'] . '|' . $r['style'] ] = true;
+			}
+		}
+
+		$out['families'] = array_diff_key( $out['families'], $on );
+
+		return $out;
+	}
+
+	/**
+	 * Hosted faces by family.
+	 *
+	 * @return array<string,array<string,bool>> Family => set of 'weight|style'.
+	 */
+	public function faces(): array {
+		global $wpdb;
+
+		$out = array();
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+		foreach ( (array) $wpdb->get_results( "SELECT DISTINCT family, weight, style FROM {$this->table()}", ARRAY_A ) as $r ) {
+			$out[ $r['family'] ][ $r['weight'] . '|' . $r['style'] ] = true;
+		}
+
+		return $out;
 	}
 
 	/**
@@ -208,7 +255,7 @@ class Registry {
 	 * overrides — they apply on every page that actually uses the family (the
 	 * caller intersects with the fonts present on the current page). Automatic,
 	 * above-the-fold preloads are NOT sourced here; they come from the per-route
-	 * beacon decision (see UsageTracker::get_decision / SmartPreload).
+	 * measurements (see UsageTracker::route_render_profile / SmartPreload).
 	 *
 	 * Deduped: one entry per family+weight+style, preferring the latin subset.
 	 *
@@ -222,6 +269,7 @@ class Registry {
 			"SELECT family, weight, style, font_file, subset
 			 FROM {$this->table()}
 			 WHERE is_preloaded = 1 AND preload_user_set = 1 AND is_enabled = 1 AND font_file <> ''
+				AND subset NOT LIKE 'slices%' AND subset NOT LIKE 'other%' AND subset NOT LIKE 'partial%'
 			 ORDER BY ( subset = 'latin' ) DESC",
 			ARRAY_A
 		);
@@ -271,7 +319,7 @@ class Registry {
 		$col = 'is_enabled' === $field ? 'load_user_set' : 'preload_user_set';
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$wpdb->query( "UPDATE {$this->table()} SET `{$field}` = " . ( $value ? 1 : 0 ) . ", `{$col}` = 1" );
+		$wpdb->query( $wpdb->prepare( "UPDATE {$this->table()} SET `{$field}` = %d, `{$col}` = 1", $value ? 1 : 0 ) );
 	}
 
 	/**
@@ -493,33 +541,6 @@ class Registry {
 	}
 
 	/**
-	 * Resolve the local font file for a family/weight/style (first subset match).
-	 *
-	 * @param string $family Family.
-	 * @param string $weight Weight.
-	 * @param string $style  Style.
-	 * @return string|null Cache-relative font filename.
-	 */
-	public function resolve_file( string $family, string $weight, string $style ): ?string {
-		global $wpdb;
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
-		$file = $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT font_file FROM {$this->table()}
-				 WHERE family = %s AND weight = %s AND style = %s AND font_file <> ''
-				 ORDER BY ( subset = 'latin' ) DESC
-				 LIMIT 1",
-				$family,
-				$weight,
-				$style
-			)
-		);
-
-		return $file ? (string) $file : null;
-	}
-
-	/**
 	 * Best hosted file to PRELOAD for a family, tolerant of weight/style drift.
 	 * The beacon reports the above-the-fold face using the element's COMPUTED
 	 * weight/style, which often differs from the hosted variant (e.g. a
@@ -547,6 +568,7 @@ class Registry {
 			$wpdb->prepare(
 				"SELECT font_file FROM {$this->table()}
 				 WHERE family = %s AND is_enabled = 1 AND font_file <> ''
+					AND subset NOT LIKE %s AND subset NOT LIKE %s AND subset NOT LIKE %s
 				 ORDER BY
 					( weight = %s AND style = %s ) DESC,
 					( style = %s ) DESC,
@@ -556,6 +578,9 @@ class Registry {
 					id ASC
 				 LIMIT 1",
 				$family,
+				'slices%',
+				'other%',
+				'partial%',
 				$weight,
 				$style,
 				$style,

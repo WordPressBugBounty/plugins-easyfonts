@@ -8,6 +8,7 @@
 namespace EasyFonts\Admin;
 
 use EasyFonts\Database\Migrator;
+use EasyFonts\Detect\Providers;
 use EasyFonts\Fonts\Registry;
 use EasyFonts\Fonts\Storage;
 use EasyFonts\Fonts\UsageTracker;
@@ -263,7 +264,7 @@ class RestApi {
 		}
 
 		if ( isset( $input['excluded_urls'] ) && is_array( $input['excluded_urls'] ) ) {
-			$current['excluded_urls'] = array_values( array_filter( array_map( 'sanitize_text_field', $input['excluded_urls'] ) ) );
+			$current['excluded_urls'] = array_values( array_filter( array_map( array( $this, 'clean_path' ), $input['excluded_urls'] ) ) );
 		}
 
 		Settings::save( $current );
@@ -336,11 +337,16 @@ class RestApi {
 
 		$field  = 'preloaded' === ( $params['field'] ?? '' ) ? 'is_preloaded' : 'is_enabled';
 		$value  = ! empty( $params['value'] );
-		$scope  = in_array( $params['scope'] ?? 'all', array( 'used', 'unused', 'all' ), true ) ? $params['scope'] : 'all';
+		$scope  = in_array( $params['scope'] ?? 'all', array( 'used', 'unused', 'all' ), true ) ? ( $params['scope'] ?? 'all' ) : 'all';
+
+		// With a search filter on, only the families on screen.
+		$only = isset( $params['families'] ) && is_array( $params['families'] )
+			? array_map( 'strval', array_filter( $params['families'], 'is_scalar' ) )
+			: null;
 
 		$registry = new Registry();
 
-		if ( 'all' === $scope ) {
+		if ( 'all' === $scope && null === $only ) {
 			$registry->set_flag_all( $field, $value );
 		} else {
 			$rendered = ( new UsageTracker() )->rendered_set();
@@ -349,7 +355,11 @@ class RestApi {
 			foreach ( $grouped as $family ) {
 				$is_used = ! empty( $family['used'] );
 
-				if ( ( 'used' === $scope && $is_used ) || ( 'unused' === $scope && ! $is_used ) ) {
+				if ( null !== $only && ! in_array( (string) $family['family'], $only, true ) ) {
+					continue;
+				}
+
+				if ( 'all' === $scope || ( 'used' === $scope && $is_used ) || ( 'unused' === $scope && ! $is_used ) ) {
 					$registry->set_flag( $field, $value, $family['family'] );
 				}
 			}
@@ -360,6 +370,17 @@ class RestApi {
 		}
 
 		return new WP_REST_Response( array( 'ok' => true ), 200 );
+	}
+
+	/**
+	 * Clean an excluded address. Decoded first: sanitize_text_field() drops
+	 * percent-encoded letters, which is how a non-Latin address is copied.
+	 *
+	 * @param mixed $url Address or path.
+	 * @return string
+	 */
+	private function clean_path( $url ): string {
+		return is_scalar( $url ) ? sanitize_text_field( rawurldecode( (string) $url ) ) : '';
 	}
 
 	/**
@@ -480,6 +501,7 @@ class RestApi {
 
 		delete_option( 'easyfonts_processed_local' );
 		delete_option( 'easyfonts_processed_external' );
+		delete_option( 'easyfonts_async_urls' );
 		delete_option( 'easyfonts_warm_key' ); // Rotate the loopback secret.
 
 		$settings              = Settings::all();
@@ -502,6 +524,7 @@ class RestApi {
 
 		delete_option( 'easyfonts_processed_local' );
 		delete_option( 'easyfonts_processed_external' );
+		delete_option( 'easyfonts_async_urls' );
 		delete_option( 'easyfonts_warm_key' ); // Rotate the loopback secret.
 		delete_transient( 'easyfonts_schema_checked' );
 
@@ -540,16 +563,19 @@ class RestApi {
 		}
 
 		$params = (array) $request->get_json_params();
-		$route  = sanitize_text_field( $params['route'] ?? '/' );
-		$device = in_array( $params['device'] ?? '', array( 'mobile', 'desktop' ), true ) ? $params['device'] : 'any';
+		$route  = UsageTracker::route_for( (string) wp_check_invalid_utf8( is_string( $params['route'] ?? null ) ? $params['route'] : '/' ) );
+		$device = 'mobile' === ( $params['device'] ?? '' ) ? 'mobile' : 'desktop';
+		$usage  = new UsageTracker();
 
-		// Normalise to a canonical path (leading '/', no query/scheme) so
-		// crafted route strings can't mint arbitrary rows, then cap the length
-		// to keep the indexed column sane.
-		$route = UsageTracker::route_for( $route );
-		$route = substr( $route, 0, 480 );
+		// Anyone can send this request, so it only counts for a page this site has
+		// hosted fonts on, and (below) for the fonts it hosts.
+		if ( ! $usage->is_known_route( $route ) ) {
+			return new WP_REST_Response( array( 'ok' => true, 'ignored' => true ), 200 );
+		}
 
-		$usage = new UsageTracker();
+		// Hard caps on payload size (defence against oversized public payloads).
+		$rendered = $this->hosted_variants( $params['rendered'] ?? null );
+		$unload   = $this->hosted_variants( $params['unload'] ?? null );
 
 		// Per-route/device throttle: once we record a beacon for a route we
 		// ignore further beacons for it for a short window. This bounds writes
@@ -560,15 +586,10 @@ class RestApi {
 		// reflected for days.
 		$throttle = (int) apply_filters( 'easyfonts_beacon_throttle_hours', 1 );
 
-		if ( $throttle > 0 && $usage->has_fresh_decision( $route, (string) $device, $throttle ) ) {
+		if ( $throttle > 0 && $usage->has_fresh_decision( $route, $device, $throttle )
+			&& ! $usage->contradicts_misses( $route, array_column( $rendered, 'family' ) ) ) {
 			return new WP_REST_Response( array( 'ok' => true, 'cached' => true ), 200 );
 		}
-
-		// Hard caps on payload size (defence against oversized public payloads).
-		$cap      = 200;
-		$rendered = is_array( $params['rendered'] ?? null ) ? array_slice( $params['rendered'], 0, $cap ) : array();
-		$preload  = is_array( $params['preload'] ?? null ) ? array_slice( $params['preload'], 0, $cap ) : array();
-		$unload   = is_array( $params['unload'] ?? null ) ? array_slice( $params['unload'], 0, $cap ) : array();
 
 		// Mark that a real-browser beacon just reported in. The admin polls this
 		// after opening the optimize iframe to confirm the X-ray actually ran
@@ -579,17 +600,9 @@ class RestApi {
 		$records = array();
 
 		foreach ( $rendered as $r ) {
-			if ( empty( $r['family'] ) ) {
-				continue;
-			}
-
-			$records[] = array(
-				'family'     => $r['family'],
-				'weight'     => $r['weight'] ?? '400',
-				'style'      => $r['style'] ?? 'normal',
-				'origin'     => 'beacon',
-				'rendered'   => 1,
-				'above_fold' => ! empty( $r['above_fold'] ) ? 1 : 0,
+			$records[] = $r + array(
+				'origin'   => 'beacon',
+				'rendered' => 1,
 			);
 		}
 
@@ -599,22 +612,14 @@ class RestApi {
 		// measured yet (keep it) — so a newly added/replaced font is never
 		// wrongly scoped out before the beacon has judged it.
 		foreach ( $unload as $u ) {
-			if ( empty( $u['family'] ) ) {
-				continue;
-			}
-
-			$records[] = array(
-				'family'     => $u['family'],
-				'weight'     => $u['weight'] ?? '400',
-				'style'      => $u['style'] ?? 'normal',
-				'origin'     => 'beacon',
-				'rendered'   => 0,
-				'above_fold' => 0,
+			$records[] = array( 'above_fold' => 0 ) + $u + array(
+				'origin'   => 'beacon',
+				'rendered' => 0,
 			);
 		}
 
 		if ( ! empty( $records ) ) {
-			$usage->record( $route, url_to_postid( home_url( $route ) ), $records );
+			$usage->record( $route, url_to_postid( Providers::normalize_url( $route ) ), $records );
 
 			// Refresh the uniformly-above-the-fold family cache from the updated
 			// usage data. Runs only when a beacon is accepted (throttled), so the
@@ -626,29 +631,56 @@ class RestApi {
 		// and preload are driven from the recorded usage above (family-level,
 		// self-correcting); this row anchors the per-route throttle (updated_at)
 		// and keeps the raw above-the-fold/unrendered snapshot for diagnostics.
-		$usage->store_decision( $route, (string) $device, $this->clean_variants( $preload ), $this->clean_variants( $unload ) );
+		$above = static function ( $r ) {
+			return $r['above_fold'];
+		};
+
+		$usage->store_decision( $route, $device, array_filter( $rendered, $above ), $unload );
 
 		return new WP_REST_Response( array( 'ok' => true ), 200 );
 	}
 
 	/**
-	 * Sanitise a list of {family,weight,style} entries.
+	 * Reduce reported {family,weight,style} entries to fonts this site hosts. A
+	 * weight that isn't one of the hosted ones (text in 600 with only 400 and 700
+	 * hosted) is kept, rounded to hundreds.
 	 *
-	 * @param array<int,mixed> $list List.
-	 * @return array<int,array{family:string,weight:string,style:string}>
+	 * @param mixed $list Reported list.
+	 * @return array<int,array{family:string,weight:string,style:string,above_fold:int}>
 	 */
-	private function clean_variants( array $list ): array {
+	private function hosted_variants( $list ): array {
+		static $hosted = null;
+
+		if ( null === $hosted ) {
+			$hosted = array();
+
+			foreach ( ( new Registry() )->faces() as $family => $faces ) {
+				$hosted[ strtolower( (string) $family ) ] = array( (string) $family, $faces );
+			}
+		}
+
 		$out = array();
 
-		foreach ( $list as $item ) {
-			if ( empty( $item['family'] ) ) {
+		foreach ( is_array( $list ) ? array_slice( $list, 0, 200 ) : array() as $item ) {
+			$known = is_array( $item ) && is_string( $item['family'] ?? null ) ? ( $hosted[ strtolower( trim( $item['family'] ) ) ] ?? null ) : null;
+
+			if ( null === $known ) {
 				continue;
 			}
 
+			$weight = is_scalar( $item['weight'] ?? null ) ? (string) $item['weight'] : '400';
+			$style  = is_scalar( $item['style'] ?? null ) ? (string) $item['style'] : 'normal';
+
+			if ( ! isset( $known[1][ $weight . '|' . $style ] ) ) {
+				$weight = (string) min( 900, max( 100, 100 * (int) round( (int) $weight / 100 ) ) );
+				$style  = 0 === strpos( $style, 'italic' ) || 0 === strpos( $style, 'oblique' ) ? 'italic' : 'normal';
+			}
+
 			$out[] = array(
-				'family' => sanitize_text_field( $item['family'] ),
-				'weight' => sanitize_text_field( (string) ( $item['weight'] ?? '400' ) ),
-				'style'  => sanitize_text_field( (string) ( $item['style'] ?? 'normal' ) ),
+				'family'     => $known[0],
+				'weight'     => $weight,
+				'style'      => $style,
+				'above_fold' => ! empty( $item['above_fold'] ) ? 1 : 0,
 			);
 		}
 
@@ -675,52 +707,36 @@ class RestApi {
 		}
 
 		$params = (array) $request->get_json_params();
-		$urls   = is_array( $params['urls'] ?? null ) ? array_slice( $params['urls'], 0, 25 ) : array();
+		$route  = is_string( $params['route'] ?? null ) ? $params['route'] : '';
+		$sig    = is_string( $params['sig'] ?? null ) ? $params['sig'] : '';
 
-		$stored  = (array) get_option( 'easyfonts_async_urls', array() );
-		$before  = count( $stored );
+		// Anyone can send this request: it only counts for the page it was sent
+		// from, which proves with a signature that this site rendered it.
+		if ( '' === $route || ! hash_equals( Settings::route_signature( $route ), $sig ) ) {
+			return new WP_REST_Response( array( 'ok' => true, 'queued' => 0 ), 200 );
+		}
 
-		foreach ( $urls as $raw ) {
-			$url = \EasyFonts\Detect\Providers::normalize_url( (string) $raw );
+		$stored = array_filter( (array) get_option( 'easyfonts_async_urls', array() ), 'is_array' );
+		$before = $stored;
+		$list   = $stored[ $route ] ?? array();
+
+		foreach ( is_array( $params['urls'] ?? null ) ? array_slice( $params['urls'], 0, 10 ) : array() as $raw ) {
+			$url = is_string( $raw ) && strlen( $raw ) < 1000 ? esc_url_raw( Providers::normalize_url( $raw ) ) : '';
 
 			// Only accept genuine provider stylesheet URLs.
-			if ( ! \EasyFonts\Detect\Providers::is_css_url( $url ) ) {
-				continue;
-			}
-
-			$url = esc_url_raw( $url );
-
-			if ( '' !== $url && ! in_array( $url, $stored, true ) ) {
-				$stored[] = $url;
+			if ( '' !== $url && Providers::is_css_url( $url ) && ( isset( $list[ $url ] ) || count( $list ) < 10 ) ) {
+				$list[ $url ] = $list[ $url ] ?? time();
 			}
 		}
 
-		// Keep the queue bounded.
-		if ( count( $stored ) > 50 ) {
-			$stored = array_slice( $stored, -50 );
+		// Keep the queue bounded: 10 per page, the 200 latest pages.
+		if ( ! empty( $list ) && $list !== ( $before[ $route ] ?? array() ) ) {
+			unset( $stored[ $route ] );
+			$stored[ $route ] = $list;
+			update_option( 'easyfonts_async_urls', array_slice( $stored, -200, null, true ), false );
 		}
 
-		if ( count( $stored ) !== $before ) {
-			update_option( 'easyfonts_async_urls', array_values( $stored ), false );
-
-			// New runtime fonts discovered → invalidate so the next render hosts
-			// them. Rate-limited: this is public input, and every bump drops the
-			// CSS fetch cache site-wide, so crafted unique URLs must not be able
-			// to thrash it.
-			if ( ! get_transient( 'easyfonts_async_bump_lock' ) ) {
-				/**
-				 * Minimum seconds between async-endpoint cache-buster bumps.
-				 *
-				 * @param int $interval
-				 */
-				$interval = max( 60, (int) apply_filters( 'easyfonts_async_bump_interval', 5 * MINUTE_IN_SECONDS ) );
-
-				set_transient( 'easyfonts_async_bump_lock', 1, $interval );
-				Settings::bump_buster();
-			}
-		}
-
-		return new WP_REST_Response( array( 'ok' => true, 'queued' => count( $stored ) ), 200 );
+		return new WP_REST_Response( array( 'ok' => true, 'queued' => count( $list ) ), 200 );
 	}
 
 	/**
@@ -776,7 +792,7 @@ class RestApi {
 		// Subsets / excluded URLs (arrays of strings).
 		foreach ( array( 'subsets', 'excluded_urls' ) as $key ) {
 			if ( isset( $incoming[ $key ] ) && is_array( $incoming[ $key ] ) ) {
-				$current[ $key ] = array_values( array_filter( array_map( 'sanitize_text_field', $incoming[ $key ] ) ) );
+				$current[ $key ] = array_values( array_filter( array_map( 'excluded_urls' === $key ? array( $this, 'clean_path' ) : 'sanitize_text_field', $incoming[ $key ] ) ) );
 			}
 		}
 

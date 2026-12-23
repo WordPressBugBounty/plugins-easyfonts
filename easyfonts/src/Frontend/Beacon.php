@@ -7,6 +7,7 @@
 
 namespace EasyFonts\Frontend;
 
+use EasyFonts\Fonts\UsageTracker;
 use EasyFonts\Settings;
 
 defined( 'ABSPATH' ) || exit;
@@ -48,10 +49,14 @@ class Beacon {
 			return;
 		}
 
-		$cfg = array(
+		$route = UsageTracker::current_route();
+		$cfg   = array(
 			'endpoint' => esc_url_raw( rest_url( 'easyfonts/v1/async-fonts' ) ),
 			'nonce'    => wp_create_nonce( 'wp_rest' ),
 			'token'    => Settings::beacon_token(),
+			'route'    => $route,
+			'sig'      => Settings::route_signature( $route ),
+			'hosted'   => array(), // Filled in by set_hosted().
 		);
 
 		$src = EASYFONTS_DIR . 'assets/frontend/async-blocker.min.js';
@@ -75,6 +80,21 @@ class Beacon {
 	}
 
 	/**
+	 * Put the provider addresses this page serves locally into the printed
+	 * blocker. Anything else it may only report, not block: the font would be
+	 * gone with nothing in its place.
+	 *
+	 * @param string   $html HTML.
+	 * @param string[] $urls Provider stylesheet URLs.
+	 * @return string
+	 */
+	public static function set_hosted( string $html, array $urls ): string {
+		$pos = empty( $urls ) ? false : strpos( $html, '"hosted":[]', (int) strpos( $html, 'window.EasyFontsAsync=' ) );
+
+		return false === $pos ? $html : substr_replace( $html, '"hosted":' . wp_json_encode( $urls, JSON_HEX_TAG | JSON_HEX_AMP ), $pos, 11 );
+	}
+
+	/**
 	 * Enqueue scripts.
 	 */
 	public function enqueue(): void {
@@ -88,7 +108,7 @@ class Beacon {
 			return;
 		}
 
-		$route  = (string) wp_parse_url( home_url( add_query_arg( array() ) ), PHP_URL_PATH );
+		$route  = UsageTracker::current_route();
 		$device = wp_is_mobile() ? 'mobile' : 'desktop';
 
 		if ( Settings::get( 'beacon', 1 ) ) {
@@ -110,7 +130,7 @@ class Beacon {
 					'endpoint' => esc_url_raw( rest_url( 'easyfonts/v1/beacon' ) ),
 					'nonce'    => wp_create_nonce( 'wp_rest' ),
 					'token'    => Settings::beacon_token(),
-					'route'    => '' === $route ? '/' : $route,
+					'route'    => $route,
 					'device'   => $device,
 				)
 			);

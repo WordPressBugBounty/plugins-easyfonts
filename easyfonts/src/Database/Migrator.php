@@ -7,6 +7,8 @@
 
 namespace EasyFonts\Database;
 
+use EasyFonts\Frontend\SmartPreload;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -14,7 +16,7 @@ defined( 'ABSPATH' ) || exit;
  */
 class Migrator {
 
-	const DB_VERSION = '2.0.2';
+	const DB_VERSION = '2.0.5';
 
 	/**
 	 * Install, upgrade, or repair tables. Safe to call on every load.
@@ -32,6 +34,8 @@ class Migrator {
 			return;
 		}
 
+		$from = (string) get_option( 'easyfonts_db_version', '' );
+
 		// An incompatible legacy schema is present → drop the empty legacy
 		// tables so we can create the correct ones. Scoped to legacy schema only.
 		if ( $this->has_legacy_schema() ) {
@@ -46,12 +50,45 @@ class Migrator {
 
 		// Only record the version once the schema is verified correct.
 		if ( $this->tables_ok() ) {
+			if ( '' !== $from && version_compare( $from, '2.0.5', '<' ) ) {
+				$this->upgrade_205();
+			}
+
 			update_option( 'easyfonts_db_version', self::DB_VERSION, false );
 		}
 
 		if ( false === get_option( 'easyfonts_cache_buster' ) ) {
 			update_option( 'easyfonts_cache_buster', time(), false );
 		}
+	}
+
+	/**
+	 * One-time changes when updating from before 2.0.5.
+	 */
+	private function upgrade_205(): void {
+		global $wpdb;
+
+		// Until now every site started with Latin only, whatever its language.
+		// Sites that never changed that get the script they are written in.
+		$settings = get_option( 'easyfonts_settings' );
+
+		if ( is_array( $settings ) && array( 'latin', 'latin-ext' ) === ( $settings['subsets'] ?? null ) ) {
+			$settings['subsets'] = self::default_subsets();
+			\EasyFonts\Settings::save( $settings );
+		}
+
+		// Font widths are measured differently now; read them again.
+		$fonts = $wpdb->prefix . 'easyfonts_fonts';
+		$wpdb->query( "UPDATE {$fonts} SET metrics = NULL" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+		// Measurements now carry the time they were made.
+		$table = $wpdb->prefix . 'easyfonts_usage';
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->query( "UPDATE {$table} SET rendered_at = last_seen WHERE rendered = 1 AND rendered_at IS NULL" );
+		$wpdb->query( "UPDATE {$table} SET above_at = last_seen WHERE above_fold = 1 AND above_at IS NULL" );
+		// phpcs:enable
+
+		delete_option( 'easyfonts_async_urls' ); // Was one list for the whole site.
 	}
 
 	/**
@@ -122,8 +159,12 @@ class Migrator {
 				hits BIGINT UNSIGNED NOT NULL DEFAULT 1,
 				beacon_misses SMALLINT UNSIGNED NOT NULL DEFAULT 0,
 				last_seen DATETIME DEFAULT NULL,
+				rendered_at DATETIME DEFAULT NULL,
+				above_at DATETIME DEFAULT NULL,
+				missed_at DATETIME DEFAULT NULL,
 				PRIMARY KEY  (id),
 				UNIQUE KEY uq_usage (usage_key),
+				KEY idx_route (page_url(190)),
 				KEY idx_family (family),
 				KEY idx_last_seen (last_seen)
 			) {$charset};"
@@ -201,6 +242,7 @@ class Migrator {
 			&& $this->column_exists( 'easyfonts_fonts', 'preload_user_set' )
 			&& $this->column_exists( 'easyfonts_usage', 'usage_key' )
 			&& $this->column_exists( 'easyfonts_usage', 'beacon_misses' )
+			&& $this->column_exists( 'easyfonts_usage', 'missed_at' )
 			&& $this->column_exists( 'easyfonts_decisions', 'route_key' );
 	}
 
@@ -299,6 +341,18 @@ class Migrator {
 	}
 
 	/**
+	 * Latin, plus the script the site is written in.
+	 *
+	 * @return string[]
+	 */
+	private static function default_subsets(): array {
+		$script = SmartPreload::subset_for( (string) get_locale() );
+		$extra  = in_array( $script, array( 'cyrillic', 'greek' ), true ) ? array( $script, $script . '-ext' ) : array( $script );
+
+		return array_values( array_unique( array_merge( array( 'latin', 'latin-ext' ), $extra ) ) );
+	}
+
+	/**
 	 * Default settings. Detectors are managed by Auto-Config, not exposed as toggles.
 	 *
 	 * @return array<string,mixed>
@@ -314,7 +368,7 @@ class Migrator {
 			'beacon'                   => 1,
 			'inline_css'               => 0,
 			'async_blocker'            => 0,
-			'subsets'                  => array( 'latin', 'latin-ext' ),
+			'subsets'                  => self::default_subsets(),
 			'detectors'                => array(),
 			'excluded_urls'            => array(),
 			'cdn_url'                  => '',

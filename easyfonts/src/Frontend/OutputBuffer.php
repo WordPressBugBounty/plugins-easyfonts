@@ -28,6 +28,13 @@ defined( 'ABSPATH' ) || exit;
 class OutputBuffer {
 
 	/**
+	 * Stand-in faces of this page (family => @font-face).
+	 *
+	 * @var array<string,string>
+	 */
+	private array $fallbacks = array();
+
+	/**
 	 * Query params page builders set on their preview/edit screens.
 	 *
 	 * @var string[]
@@ -153,7 +160,7 @@ class OutputBuffer {
 				// 2. Strip now-useless Google resource hints (only when we've
 				//    actually localised — otherwise the page still uses the
 				//    provider and needs its preconnect/dns-prefetch hints).
-				if ( Settings::get( 'strip_hints', 1 ) ) {
+				if ( Settings::get( 'strip_hints', 1 ) && ! Consolidator::uses_provider() ) {
 					$stripped = $this->html->strip_font_hints( $buffer, Providers::hint_hosts() );
 					$buffer   = $stripped['html'];
 				}
@@ -161,11 +168,23 @@ class OutputBuffer {
 				// 3. Inject preloads → consolidated stylesheet → metric fallbacks.
 				$head = $this->build_head( $route, $device, $fold_faces );
 
+				// The stand-in names go into the site's own CSS first, so ours isn't
+				// scanned for font stacks as well.
+				if ( ! empty( $this->fallbacks ) ) {
+					$buffer = ( new MetricFallbacks() )->apply( $buffer, array_keys( $this->fallbacks ), array_column( Consolidator::touched(), 'family' ) );
+				}
+
 				if ( '' !== $head ) {
 					$buffer = $this->html->before_head_close( $buffer, $head );
 				}
 
-				// 4. Log what we hosted this request (origin=buffer).
+				// 4. Tell the async blocker what it may block: only what this page
+				//    now has locally.
+				if ( Settings::get( 'async_blocker', 0 ) ) {
+					$buffer = Beacon::set_hosted( $buffer, Consolidator::hosted_urls() );
+				}
+
+				// 5. Log what we hosted this request (origin=buffer).
 				$this->log_usage( $route );
 			}
 
@@ -200,8 +219,9 @@ class OutputBuffer {
 	 * requests. No wp-cron involved.
 	 */
 	private function schedule_warm(): void {
-		$url  = home_url( add_query_arg( array() ) );
-		$lock = 'easyfonts_warm_' . md5( UsageTracker::route_for( $url ) );
+		$uri  = (string) wp_unslash( $_SERVER['REQUEST_URI'] ?? '/' ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$url  = Providers::normalize_url( '/' . ltrim( (string) preg_replace( '#^https?://[^/]+#i', '', $uri ), '/' ) );
+		$lock = 'easyfonts_warm_' . md5( UsageTracker::current_route() );
 
 		// One in-flight warm per route at a time.
 		if ( get_transient( $lock ) ) {
@@ -298,10 +318,10 @@ class OutputBuffer {
 		$touched = Consolidator::touched();
 
 		if ( Settings::get( 'metric_fallbacks', 1 ) && ! empty( $touched ) ) {
-			$css = ( new MetricFallbacks() )->build_for( $touched );
+			$this->fallbacks = ( new MetricFallbacks() )->build_for( $touched );
 
-			if ( '' !== $css ) {
-				$out .= '<style id="easyfonts-fallbacks">' . $css . '</style>' . "\n";
+			if ( ! empty( $this->fallbacks ) ) {
+				$out .= '<style id="easyfonts-fallbacks">' . implode( '', $this->fallbacks ) . '</style>' . "\n";
 			}
 		}
 
@@ -333,7 +353,9 @@ class OutputBuffer {
 	private function log_usage( string $route = '' ): void {
 		$touched = Consolidator::touched();
 
-		if ( empty( $touched ) ) {
+		// Not for "not found" pages and searches: anyone can make up endless
+		// addresses for those, and each would get its own rows.
+		if ( empty( $touched ) || is_404() || is_search() ) {
 			return;
 		}
 
@@ -526,35 +548,57 @@ class OutputBuffer {
 		//     prefix, e.g. "/cart" matches "/cart" and "/cart/checkout" but NOT
 		//     "/cart-guide".
 		$excluded = (array) Settings::get( 'excluded_urls', array() );
-		$path     = (string) wp_parse_url( home_url( add_query_arg( array() ) ), PHP_URL_PATH );
-		$path     = '' === $path ? '/' : $path;
 
 		foreach ( $excluded as $ex ) {
-			$ex = trim( (string) $ex );
-
-			if ( '' === $ex ) {
-				continue;
-			}
-
-			if ( false !== strpos( $ex, '*' ) ) {
-				if ( fnmatch( $ex, $path ) ) {
-					return false;
-				}
-				continue;
-			}
-
-			$norm = '/' . ltrim( $ex, '/' );
-
-			if ( $path === $norm || $path === rtrim( $norm, '/' ) ) {
-				return false;
-			}
-
-			if ( 0 === strpos( $path, rtrim( $norm, '/' ) . '/' ) ) {
+			if ( self::path_excluded( trim( (string) $ex ) ) ) {
 				return false;
 			}
 		}
 
 		return true;
+	}
+
+	/**
+	 * Does an "Excluded URLs" line match the current address? On a site in a
+	 * subfolder both "/blog/cart" and "/cart" mean its cart page.
+	 *
+	 * @param string $ex Pattern.
+	 * @return bool
+	 */
+	private static function path_excluded( string $ex ): bool {
+		if ( '' === $ex ) {
+			return false;
+		}
+
+		$path  = UsageTracker::current_route();
+		$home  = rtrim( (string) wp_parse_url( home_url(), PHP_URL_PATH ), '/' );
+		$paths = array( $path );
+
+		if ( '' !== $home && 0 === strpos( $path . '/', $home . '/' ) ) {
+			$paths[] = '/' . ltrim( substr( $path, strlen( $home ) ), '/' );
+		}
+
+		// A pasted full address means its path; non-Latin ones may be written
+		// readable or encoded.
+		$glob = false !== strpos( $ex, '*' );
+		$norm = $glob ? $ex : UsageTracker::route_for( $ex );
+
+		foreach ( $paths as $path ) {
+
+			if ( $glob ) {
+				if ( fnmatch( $norm, $path ) || fnmatch( $norm, rawurldecode( $path ) ) ) {
+					return true;
+				}
+				continue;
+			}
+
+			// "/" is the home page alone, not everything below it.
+			if ( rtrim( $path, '/' ) === rtrim( $norm, '/' ) || ( '/' !== $norm && 0 === strpos( $path, rtrim( $norm, '/' ) . '/' ) ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

@@ -133,9 +133,9 @@ class Providers {
 			return $url;
 		}
 
-		// Root-relative → site root.
+		// Root-relative → the root of the file it was found in, else the site's.
 		if ( 0 === strpos( $url, '/' ) ) {
-			return home_url( $url );
+			return self::origin( '' !== $base_url ? $base_url : home_url() ) . $url;
 		}
 
 		// Truly relative → resolve against the base directory.
@@ -147,28 +147,35 @@ class Providers {
 	}
 
 	/**
-	 * Does this URL point at a known font-provider host (any path)?
+	 * Does this CSS mention any provider host? (cheap pre-filter)
 	 *
-	 * Broader than is_css_url(): also matches gstatic font binaries and any
-	 * provider host, so we can recognise remote @font-face src values.
-	 *
-	 * @param string $url URL.
+	 * @param string $css CSS.
 	 * @return bool
 	 */
-	public static function is_provider_url( string $url ): bool {
-		$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
-
-		if ( '' === $host ) {
-			return false;
-		}
-
-		foreach ( self::hint_hosts() as $candidate ) {
-			if ( self::host_matches( $host, $candidate ) ) {
+	public static function mentioned_in( string $css ): bool {
+		foreach ( self::hint_hosts() as $host ) {
+			if ( false !== strpos( $css, $host ) ) {
 				return true;
 			}
 		}
 
 		return false;
+	}
+
+	/**
+	 * Scheme + host (+ port) of a URL, without a trailing slash.
+	 *
+	 * @param string $url Absolute URL.
+	 * @return string
+	 */
+	public static function origin( string $url ): string {
+		$parts = wp_parse_url( $url );
+
+		if ( empty( $parts['host'] ) ) {
+			return '';
+		}
+
+		return ( $parts['scheme'] ?? ( is_ssl() ? 'https' : 'http' ) ) . '://' . $parts['host'] . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' );
 	}
 
 	/**
@@ -185,7 +192,7 @@ class Providers {
 			return $relative;
 		}
 
-		$origin = $parts['scheme'] . '://' . $parts['host'] . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' );
+		$origin = self::origin( $base_url );
 		$dir    = isset( $parts['path'] ) ? preg_replace( '#/[^/]*$#', '/', $parts['path'] ) : '/';
 
 		// Collapse ../ segments.

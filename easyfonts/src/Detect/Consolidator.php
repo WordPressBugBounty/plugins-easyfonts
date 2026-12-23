@@ -6,14 +6,14 @@
  * behind, created @import chains, and produced malformed CSS), this runs ONE
  * pass that:
  *
- *   1. COLLECT  — gather every Google/Bunny font source from <link> tags,
- *                 inline <style> (@import + remote @font-face), same-origin and
- *                 external CSS files, and JS web-font loaders.
- *   2. AGGREGATE— parse all sources into normalized variants, dedupe, and filter
- *                 by subset (inferred from unicode-range, comment-independent).
- *   3. HOST     — download each unique woff2 once, register it, and build ONE
- *                 clean local stylesheet (correct font-display placement).
- *   4. APPLY    — strip every original source and inject a single <link>.
+ *   1. COLLECT  — find every Google/Bunny font source: <link> tags, inline
+ *                 <style> (@import + remote @font-face), same-origin and external
+ *                 CSS files, JS web-font loaders and links added at runtime.
+ *   2. RESOLVE  — per source: parse it into normalized variants, filter by subset
+ *                 and download each unique woff2 once. A source that resolves is
+ *                 taken out of the page; one that can't be fetched stays as it is.
+ *   3. HOST     — build ONE clean local stylesheet (correct font-display
+ *                 placement) and register what it contains.
  *
  * @package EasyFonts
  */
@@ -23,6 +23,7 @@ namespace EasyFonts\Detect;
 use EasyFonts\Fonts\Downloader;
 use EasyFonts\Fonts\Registry;
 use EasyFonts\Fonts\Storage;
+use EasyFonts\Fonts\UsageTracker;
 use EasyFonts\Frontend\HtmlProcessor;
 use EasyFonts\Parser\FontFaceParser;
 use EasyFonts\Settings;
@@ -65,25 +66,46 @@ class Consolidator {
 	private HtmlProcessor $html;
 
 	/**
-	 * Provider CSS URLs to fetch: url => provider.
+	 * Faces for the consolidated stylesheet: identity => [rule, family, weight, style].
 	 *
-	 * @var array<string,string>
+	 * @var array<string,array<string,string>>
 	 */
-	private array $css_urls = array();
+	private array $faces = array();
 
 	/**
-	 * Raw remote @font-face CSS snippets found inline / in files: each [css, provider].
+	 * Provider stylesheets resolved so far this request (see provider_sheet()).
 	 *
-	 * @var array<int,array{css:string,provider:string}>
+	 * @var array<string,array{faces:array,rest:string}|null>
 	 */
-	private array $raw_blocks = array();
+	private array $sheets = array();
 
 	/**
-	 * Exact <link> hrefs to physically remove.
+	 * Registry rows for the variants seen this request, by variant key.
 	 *
-	 * @var string[]
+	 * @var array<string,array<string,mixed>>
 	 */
-	private array $remove_links = array();
+	private array $rows = array();
+
+	/**
+	 * Fonts the user switched off (see Registry::switched_off()).
+	 *
+	 * @var array{families:array<string,bool>,faces:array<string,bool>}|null
+	 */
+	private ?array $off = null;
+
+	/**
+	 * Did this request replace or remove any font source?
+	 *
+	 * @var bool
+	 */
+	private bool $replaced = false;
+
+	/**
+	 * Is anything on this page still loaded from a provider?
+	 *
+	 * @var bool
+	 */
+	private bool $kept = false;
 
 	/**
 	 * Detector ids that contributed at least one source (for Auto-Config).
@@ -101,14 +123,6 @@ class Consolidator {
 	 * @var bool
 	 */
 	private bool $missing = false;
-
-	/**
-	 * Number of local/external stylesheets rewritten in place to cleaned copies
-	 * this request (independent of the consolidated provider stylesheet).
-	 *
-	 * @var int
-	 */
-	private int $local_rewrites = 0;
 
 	/**
 	 * Font binaries downloaded so far this request (warm-budget counter).
@@ -178,6 +192,22 @@ class Consolidator {
 	private static bool $localized = false;
 
 	/**
+	 * Whether the page still loads something from a provider after the most
+	 * recent run (a source that couldn't be fetched keeps its original link).
+	 *
+	 * @var bool
+	 */
+	private static bool $uses_provider = false;
+
+	/**
+	 * Provider stylesheet URLs the most recent run hosted, for the async
+	 * blocker: only these may be blocked in the browser.
+	 *
+	 * @var array<string,bool>
+	 */
+	private static array $hosted_urls = array();
+
+	/**
 	 * Variants hosted this request (for fallbacks + usage logging).
 	 *
 	 * @var array<int,array{family:string,weight:string,style:string}>
@@ -217,6 +247,24 @@ class Consolidator {
 	 */
 	public static function needs_warm(): bool {
 		return self::$needs_warm;
+	}
+
+	/**
+	 * Does the page still load something from a provider?
+	 *
+	 * @return bool
+	 */
+	public static function uses_provider(): bool {
+		return self::$uses_provider;
+	}
+
+	/**
+	 * Provider stylesheet URLs hosted on this page.
+	 *
+	 * @return string[]
+	 */
+	public static function hosted_urls(): array {
+		return array_keys( self::$hosted_urls );
 	}
 
 	/**
@@ -264,12 +312,12 @@ class Consolidator {
 	 * Run the full consolidation pass over a document.
 	 *
 	 * Transactional + fail-safe: detection/rewriting happens on a working copy.
-	 * The rewritten page is only returned ("committed") when EVERY enabled font
-	 * it needs is already served locally. If any needed font isn't cached yet and
-	 * downloads are disabled for this request (a normal visitor render never
-	 * downloads — that's what used to stall and white-screen the site), the
-	 * ORIGINAL page is returned unchanged (so the original Google Fonts keep
-	 * working — no FOUC, no missing text) and a background warm is flagged.
+	 * If any needed font isn't cached yet and downloads are disabled for this
+	 * request (a normal visitor render never downloads — that's what used to
+	 * stall and white-screen the site), the ORIGINAL page is returned unchanged
+	 * (so the original Google Fonts keep working — no FOUC, no missing text) and
+	 * a background warm is flagged. A source that a warm already tried and could
+	 * not get keeps its original link; the others are still replaced.
 	 *
 	 * @param string $html  Full HTML.
 	 * @param bool   $force Reserved (probe mode); detection is identical.
@@ -284,8 +332,13 @@ class Consolidator {
 		self::$stylesheet_file = '';
 		self::$needs_warm      = false;
 		self::$localized       = false;
+		self::$uses_provider   = false;
+		self::$hosted_urls     = array();
+		self::$touched         = array();
 		$this->missing         = false;
-		$this->local_rewrites  = 0;
+		$this->replaced        = false;
+		$this->kept            = false;
+		Downloader::take_pending();
 
 		// 1. COLLECT (each step may rewrite the working HTML — e.g. strip inline
 		//    blocks, or rewrite a theme stylesheet to a cleaned local copy). We
@@ -301,47 +354,25 @@ class Consolidator {
 			return $original;
 		}
 
-		$has_provider = ! empty( $this->css_urls ) || ! empty( $this->raw_blocks );
+		self::$needs_warm = Downloader::take_pending() || $this->missing || self::$needs_warm;
 
-		// Nothing font-related found at all → return the page untouched.
-		if ( ! $has_provider && 0 === $this->local_rewrites ) {
-			return $original;
-		}
-
-		// 2. AGGREGATE + 3. HOST the consolidated (provider <link> / inline) set.
-		//    Downloads only happen here when allowed (admin/CLI/warm); on a
-		//    visitor render the missing flag is set instead.
-		$file_url = null;
-
-		if ( $has_provider ) {
-			$variants = $this->aggregate();
-
-			if ( ! empty( $variants ) ) {
-				$file_url = $this->host( $variants );
-			}
-		}
-
-		// If ANY enabled font the page needs isn't served locally yet, don't touch
-		// the page — keep the originals working and warm the cache in background.
-		if ( $this->missing ) {
+		// ANY enabled font the page needs isn't served locally yet → don't touch
+		// the page, keep the originals working and warm the cache in background.
+		// Nothing replaced → return the page untouched as well.
+		if ( $this->missing || ! $this->replaced ) {
 			return $this->bail( $original );
 		}
 
-		// Nothing actually localized (no consolidated sheet built and no local
-		// stylesheet rewritten) → return the page untouched.
-		if ( null === $file_url && 0 === $this->local_rewrites ) {
+		// 2. HOST: one stylesheet for everything the page still needs. None at all
+		//    is fine too — every font switched off or unused here.
+		if ( ! empty( $this->faces ) && ! $this->write_sheet() ) {
 			return $this->bail( $original );
 		}
 
-		// Everything needed is hosted locally. Physically remove the provider
-		// <link> tags we flagged — but only when we built a consolidated
-		// replacement for them (otherwise leave them, so we never drop fonts).
-		if ( null !== $file_url ) {
-			$working              = $this->html->remove_stylesheet_links( $working, array_values( array_unique( $this->remove_links ) ) );
-			self::$stylesheet_url = $file_url;
-		}
+		$this->save_rows();
 
-		self::$localized = true;
+		self::$localized     = true;
+		self::$uses_provider = $this->kept;
 
 		foreach ( array_keys( $this->contributed ) as $id ) {
 			Settings::learn_detector( $id );
@@ -352,8 +383,7 @@ class Consolidator {
 
 	/**
 	 * Abort the rewrite: clear any partial output state and return the page
-	 * exactly as it came in. If fonts are missing only because downloads were
-	 * disabled (visitor render), flag a background warm.
+	 * exactly as it came in.
 	 *
 	 * @param string $original Untouched HTML.
 	 * @return string
@@ -362,10 +392,7 @@ class Consolidator {
 		self::$stylesheet_url  = '';
 		self::$stylesheet_file = '';
 		self::$touched         = array();
-
-		if ( $this->missing && ! Downloader::fonts_allowed() ) {
-			self::$needs_warm = true;
-		}
+		self::$hosted_urls     = array();
 
 		return $original;
 	}
@@ -384,11 +411,13 @@ class Consolidator {
 		}
 
 		/**
-		 * Max font binaries to download in a single warm request.
+		 * Max font binaries to download in a single warm request. One weight of
+		 * a Japanese or Korean font is ~120 small files; the time limit below is
+		 * what keeps a warm short.
 		 *
 		 * @param int $max
 		 */
-		$max_n = (int) apply_filters( 'easyfonts_warm_max_downloads', 25 );
+		$max_n = (int) apply_filters( 'easyfonts_warm_max_downloads', 150 );
 
 		/**
 		 * Max wall-clock seconds to spend downloading in a single warm request.
@@ -409,7 +438,7 @@ class Consolidator {
 	 * --------------------------------------------------------------------- */
 
 	/**
-	 * Walk <link> tags: flag provider stylesheets for removal, and rewrite
+	 * Walk <link> tags: replace provider stylesheets, and rewrite
 	 * same-origin/external CSS files that hide provider fonts to cleaned copies.
 	 *
 	 * @param string $html HTML.
@@ -418,20 +447,35 @@ class Consolidator {
 	private function collect_from_links( string $html ): string {
 		$result = $this->html->rewrite_stylesheet_links(
 			$html,
-			function ( $href ) {
+			function ( $href, $attrs ) {
 				$url = Providers::normalize_url( $href );
 
 				// Direct provider stylesheet → consolidated pipeline (removed +
-				// re-emitted as one clean local sheet).
+				// re-emitted as one clean local sheet). Its other rules (the class
+				// of an icon font) stay where the link was, so the theme's rules
+				// after it still win.
 				if ( Providers::is_css_url( $url ) ) {
-					$this->add_css_url( $url, 'link' );
-					$this->remove_links[] = $href;
-					return null;
+					$sheet = $this->provider_sheet( $url );
+
+					if ( null === $sheet ) {
+						return null;
+					}
+
+					$this->add_sheet( $sheet, 'link' );
+
+					if ( '' === $sheet['rest'] ) {
+						return array( 'html' => '' );
+					}
+
+					$media = (string) ( $attrs['media'] ?? '' );
+					$media = '' === $media || ! empty( $attrs['onload'] ) ? '' : ' media="' . esc_attr( $media ) . '"';
+
+					return array( 'html' => '<style' . $media . '>' . $sheet['rest'] . '</style>' );
 				}
 
 				// A real CSS file (theme/plugin) that may hide provider fonts in
 				// @import or @font-face rules.
-				if ( $this->fetcher->is_skippable( $url ) ) {
+				if ( ! empty( $attrs['preload'] ) || $this->fetcher->is_skippable( $url ) ) {
 					return null;
 				}
 
@@ -440,11 +484,16 @@ class Consolidator {
 					? $this->fetcher->read_local( $url )
 					: $this->fetcher->read_external( $url, $this->downloader );
 
-				if ( null === $css || ! $this->mentions_provider( $css ) ) {
+				if ( null === $css ) {
+					// An external file we haven't read yet: it may hold fonts, so the
+					// page waits for the warm that reads it.
+					$this->missing = $this->missing || ( ! $is_local && $this->downloader->cold );
 					return null;
 				}
 
-				$detector = $is_local ? 'local_css' : 'external_css';
+				if ( ! Providers::mentioned_in( $css ) ) {
+					return null;
+				}
 
 				// Localise IN PLACE: download the provider fonts, rewrite their
 				// @font-face src to local URLs, inline any provider @import (also
@@ -457,15 +506,19 @@ class Consolidator {
 				}
 
 				// Save the localised copy in a clean css/ folder (no doubled-hash
-				// folder, which security scanners flag).
-				$filename = 'css/ext-' . substr( hash( 'sha256', $url ), 0, 18 ) . '.css';
+				// folder, which security scanners flag), named by its content:
+				// written once, and a changed theme file gets a new copy while
+				// page-cached HTML keeps the old one.
+				$filename = 'css/ext-' . substr( hash( 'sha256', $url . '|' . $localized ), 0, 18 ) . '.css';
 
-				if ( ! $this->storage->write( $filename, $localized ) ) {
+				if ( $this->storage->exists( $filename ) ) {
+					$this->storage->keep( $filename );
+				} elseif ( ! $this->storage->write( $filename, $localized ) ) {
+					$this->kept = true;
 					return null;
 				}
 
-				$this->mark( $detector );
-				$this->local_rewrites++;
+				$this->mark( $is_local ? 'local_css' : 'external_css' );
 
 				return add_query_arg( 'ver', Settings::buster(), $this->storage->url( $filename ) );
 			}
@@ -488,36 +541,40 @@ class Consolidator {
 			function ( $css ) {
 				$original = $css;
 
-				// Provider @import → collect + remove the statement.
-				$replaced = preg_replace_callback(
-					'/@import\s+(?:url\(\s*)?[\'"]?([^\'")\s]+)[\'"]?\s*\)?\s*;?/i',
-					function ( $m ) {
-						$url = Providers::normalize_url( $m[1] );
+				if ( false === stripos( $css, '@import' ) && ! Providers::mentioned_in( $css ) ) {
+					return null;
+				}
 
-						if ( Providers::is_css_url( $url ) ) {
-							$this->add_css_url( $url, 'inline' );
-							return '';
+				// Provider @import → its faces join the consolidated sheet.
+				$css = $this->replace_imports(
+					$css,
+					'',
+					function ( $url ) {
+						$sheet = $this->provider_sheet( $url );
+
+						if ( null === $sheet ) {
+							return null;
 						}
 
-						return $m[0];
-					},
-					$css
-				);
-				$css      = is_string( $replaced ) ? $replaced : $original;
+						$this->add_sheet( $sheet, 'inline' );
 
-				// Remote @font-face → collect raw block + remove it.
-				$blocks = $this->parser->blocks( $css );
-
-				foreach ( $blocks as $block ) {
-					if ( $this->parser->is_remote_origin( $block['full'] ) ) {
-						$this->raw_blocks[] = array(
-							'css'      => $block['full'],
-							'provider' => Providers::id_for( $block['full'] ),
-						);
-						$css = str_replace( $block['full'], '', $css );
-						$this->mark( 'inline' );
+						return array( '', $sheet['rest'] );
 					}
-				}
+				);
+
+				// Remote @font-face → likewise.
+				$css = $this->replace_faces(
+					$css,
+					'',
+					true,
+					function ( $face ) {
+						if ( null !== $face ) {
+							$this->add_sheet( array( 'faces' => array( $face['id'] => $face ) ), 'inline' );
+						}
+
+						return '';
+					}
+				);
 
 				return $css === $original ? null : $css;
 			}
@@ -527,123 +584,139 @@ class Consolidator {
 	}
 
 	/**
-	 * Detect the JS Web Font Loader, convert its config to a provider CSS URL,
-	 * and neutralise the loader scripts.
+	 * Detect the JS Web Font Loader, host the Google fonts its configs ask for,
+	 * and swap the loader for a stand-in. Only the loader itself is replaced:
+	 * the page's own scripts, including the ones holding the config, stay and
+	 * get the callbacks they expect.
+	 *
+	 * All or nothing: when any config can't be read, or also loads from another
+	 * service (Typekit…), the loader is left alone.
 	 *
 	 * @param string $html HTML.
 	 * @return string
 	 */
 	private function collect_from_webfont( string $html ): string {
-		if ( false === stripos( $html, 'WebFont' ) && false === stripos( $html, 'webfont.js' ) ) {
-			return $html;
-		}
-
-		// Match the Google config object in either authoring style:
-		//   WebFontConfig['google'] = { families: [...] }   (bracket assignment)
-		//   ... google: { families: [...] } ...             (object literal)
-		// The object body has no nested braces (families uses [ ]), so [^{}] is safe.
-		if ( ! preg_match(
-			'/(?:WebFontConfig\s*\[\s*[\'"]google[\'"]\s*\]\s*=\s*|[\'"]?google[\'"]?\s*:\s*)(\{[^{}]*\})/is',
-			$html,
-			$m
-		) ) {
-			return $html;
-		}
-
-		// HTML-decode the captured object (&amp;subset=latin → &subset=latin)
-		// BEFORE parsing, or the entity breaks family/subset extraction.
-		$block = html_entity_decode( $m[1], ENT_QUOTES | ENT_HTML5 );
-
-		if ( ! preg_match( '/families\s*:\s*\[(.*?)\]/is', $block, $fm ) ) {
+		if ( false === stripos( $html, 'WebFont' ) ) {
 			return $html;
 		}
 
 		$families = array();
 		$subsets  = array();
+		$first    = null;
+		$offset   = 0;
 
-		if ( preg_match_all( '/[\'"]([^\'"]+)[\'"]/', $fm[1], $items ) ) {
-			foreach ( $items[1] as $item ) {
-				$parsed = $this->webfont_family_to_spec( $item );
+		// Linear walk over inline scripts (no regex over the whole page).
+		while ( false !== ( $open = stripos( $html, '<script', $offset ) ) ) {
+			$gt    = strpos( $html, '>', $open );
+			$close = false === $gt ? false : stripos( $html, '</script', $gt );
 
-				if ( ! empty( $parsed['family'] ) ) {
-					$families[] = $parsed;
-
-					if ( '' !== $parsed['subset'] ) {
-						$subsets = array_merge( $subsets, explode( ',', $parsed['subset'] ) );
-					}
-				}
+			if ( false === $close ) {
+				break;
 			}
+
+			$code   = substr( $html, $gt + 1, $close - $gt - 1 );
+			$offset = $close + 8;
+
+			if ( ! preg_match( '/\bWebFont\s*\.\s*load\s*\(|\bWebFontConfig\b/', $code ) ) {
+				continue;
+			}
+
+			$found = $this->webfont_families( $code );
+
+			if ( null === $found ) {
+				return $html;
+			}
+
+			$first    = $first ?? $open;
+			$families = array_merge( $families, $found );
 		}
 
 		if ( empty( $families ) ) {
 			return $html;
 		}
 
+		foreach ( $families as $spec ) {
+			if ( '' !== $spec['subset'] ) {
+				$subsets = array_merge( $subsets, explode( ',', $spec['subset'] ) );
+			}
+		}
+
 		// Build a modern Google CSS2 request. CSS2 is the endpoint the rest of the
 		// pipeline is proven against (subset comments + unicode-ranges parse
 		// cleanly), unlike the legacy v1 /css endpoint. Each family becomes a
 		// `family=Name:ital,wght@…` parameter. Subsets from the config travel as a
-		// global &subset= param; aggregate() merges in user-selected subsets too.
-		$url = $this->build_css2_url( $families );
-
-		if ( '' === $url ) {
-			return $html;
-		}
-
+		// global &subset= param.
+		$url     = $this->build_css2_url( $families );
 		$subsets = array_values( array_unique( array_filter( $subsets ) ) );
 
 		if ( ! empty( $subsets ) ) {
 			$url .= '&subset=' . implode( ',', $subsets );
 		}
 
-		$this->add_css_url( $url, 'webfont' );
-		$this->mark( 'webfont' );
+		$sheet = $this->provider_sheet( $url );
 
-		// Remove webfont.js loader scripts + the WebFontConfig block. The src
-		// pattern uses bounded character classes (safe); null-guard it anyway so a
-		// PCRE failure can never blank the page. The WebFontConfig block is removed
-		// by a linear scan instead of a tempered-dot regex — that regex hit the
-		// PCRE2 JIT stack limit on ordinary inline scripts and blanked the page.
-		$stripped = preg_replace( '#<script\b[^>]*\bsrc=[\'"][^\'"]*webfont(?:\.min)?\.js[\'"][^>]*>\s*</script>#i', '', $html );
-		$html     = is_string( $stripped ) ? $stripped : $html;
-		$html     = $this->remove_script_block_containing( $html, 'WebFontConfig' );
+		if ( null === $sheet ) {
+			return $html;
+		}
 
-		return $html;
+		// The stand-in goes first, then every way of loading the real one goes: as
+		// a script tag, and as an address inside a script that adds the tag.
+		$stub = '<script id="easyfonts-webfont">(function(w,d){var h=d.documentElement,r=function(c){c=c||{};if(c.classes!==false){h.className+=" wf-active"}["loading","active"].forEach(function(n){if(typeof c[n]==="function"){c[n]()}})};w.WebFont={load:function(c){(d.fonts&&d.fonts.ready?d.fonts.ready:Promise.resolve()).then(function(){r(c)})}};d.addEventListener("DOMContentLoaded",function(){if(w.WebFontConfig){w.WebFont.load(w.WebFontConfig)}})})(window,document);</script>';
+		$out  = substr_replace( $html, $stub, $first, 0 );
+		$out  = preg_replace( '#<script\b[^>]*\bsrc=[\'"][^\'"]*webfont(?:loader)?(?:\.min)?\.js[^\'"]*[\'"][^>]*>\s*</script>#i', '', $out );
+		$out  = is_string( $out ) ? preg_replace( '#(?:https?:)?(?:\\\\?/){2}[a-z0-9.\-]+(?:\\\\?/[\w.\-]+)*\\\\?/webfont(?:loader)?(?:\.min)?\.js#i', 'data:text/javascript,', $out ) : null;
+
+		if ( ! is_string( $out ) ) {
+			$this->kept = true;
+			return $html;
+		}
+
+		$this->add_sheet( $sheet, 'webfont' );
+
+		return $out;
 	}
 
 	/**
-	 * Remove any <script>…</script> block whose contents contain $needle, using a
-	 * linear strpos scan (no regex → no catastrophic backtracking / JIT crash).
+	 * Google families asked for by the Web Font Loader configs in one script.
 	 *
-	 * @param string $html   HTML.
-	 * @param string $needle Marker that must appear inside the script.
-	 * @return string
+	 * @param string $code Script text.
+	 * @return array<int,array{family:string,weights:string[],italics:string[],subset:string}>|null
+	 *         Null when the script can't be served from local fonts alone.
 	 */
-	private function remove_script_block_containing( string $html, string $needle ): string {
-		$offset = 0;
-
-		while ( true ) {
-			$pos = stripos( $html, $needle, $offset );
-
-			if ( false === $pos ) {
-				break;
-			}
-
-			$start = strripos( substr( $html, 0, $pos ), '<script' );
-			$gt    = false === $start ? false : strpos( $html, '>', $start );
-			$end   = stripos( $html, '</script>', $pos );
-
-			// Marker isn't inside a clean <script>…</script> wrapper → skip past it.
-			if ( false === $start || false === $gt || false === $end || $gt > $pos ) {
-				$offset = $pos + strlen( $needle );
-				continue;
-			}
-
-			$html   = substr( $html, 0, $start ) . substr( $html, $end + 9 );
-			$offset = $start;
+	private function webfont_families( string $code ): ?array {
+		if ( preg_match( '/\b(?:typekit|custom|fontdeck|monotype|ascender)[\'"]?\s*(?:\]\s*=|:)\s*\{/i', $code ) ) {
+			return null;
 		}
 
-		return $html;
+		// Match the Google config object in either authoring style:
+		//   WebFontConfig['google'] = { families: [...] }   (bracket assignment)
+		//   ... google: { families: [...] } ...             (object literal)
+		// The object body has no nested braces (families uses [ ]), so [^{}] is safe.
+		if ( ! preg_match_all( '/(?:WebFontConfig\s*(?:\[\s*[\'"]google[\'"]\s*\]|\.\s*google)\s*=\s*|[\'"]?google[\'"]?\s*:\s*)(\{[^{}]*\})/is', $code, $configs ) ) {
+			return null;
+		}
+
+		$families = array();
+
+		foreach ( $configs[1] as $block ) {
+			// HTML-decode the captured object (&amp;subset=latin → &subset=latin)
+			// BEFORE parsing, or the entity breaks family/subset extraction.
+			$block = html_entity_decode( $block, ENT_QUOTES | ENT_HTML5 );
+
+			if ( ! preg_match( '/families[\'"]?\s*:\s*\[(.*?)\]/is', $block, $fm ) || ! preg_match_all( '/\'([^\']+)\'|"([^"]+)"/', $fm[1], $items ) ) {
+				return null;
+			}
+
+			foreach ( $items[0] as $item ) {
+				$spec = $this->webfont_family_to_spec( substr( $item, 1, -1 ) );
+
+				if ( '' !== $spec['family'] ) {
+					$families[] = $spec;
+				}
+			}
+		}
+
+		return $families;
 	}
 
 	/**
@@ -792,11 +865,11 @@ class Consolidator {
 	}
 
 	/**
-	 * Fold in Google/Bunny CSS URLs that were injected by JavaScript at runtime
-	 * and reported by async-blocker.js (stored via REST /async-fonts). These
-	 * never appear in the server-rendered HTML, so this is how arbitrary
-	 * JS-loaded fonts get self-hosted — closing the one detection gap versus a
-	 * pure output-buffer scanner.
+	 * Fold in Google/Bunny CSS URLs that JavaScript added to THIS page at runtime
+	 * and async-blocker.js reported (stored via REST /async-fonts). These never
+	 * appear in the server-rendered HTML, so this is how arbitrary JS-loaded
+	 * fonts get self-hosted. The page never waits for them: until they are
+	 * hosted, the browser keeps loading them itself.
 	 *
 	 * @return void
 	 */
@@ -805,107 +878,316 @@ class Consolidator {
 			return;
 		}
 
-		$urls = (array) get_option( 'easyfonts_async_urls', array() );
+		$stored = (array) get_option( 'easyfonts_async_urls', array() );
+		$urls   = $stored[ UsageTracker::current_route() ] ?? array();
 
-		foreach ( $urls as $url ) {
+		foreach ( array_keys( is_array( $urls ) ? $urls : array() ) as $url ) {
 			$url = Providers::normalize_url( (string) $url );
 
-			if ( Providers::is_css_url( $url ) ) {
-				$this->add_css_url( $url, 'async' );
+			if ( Providers::is_css_url( $url ) && ! isset( self::$hosted_urls[ $url ] ) ) {
+				$missing = $this->missing;
+				$kept    = $this->kept;
+				$sheet   = $this->provider_sheet( $url );
+
+				if ( $this->missing && ! $missing ) {
+					$this->missing = Downloader::fonts_allowed();
+					self::$needs_warm = true;
+				}
+
+				$this->kept = $kept;
+
+				if ( null !== $sheet ) {
+					$this->add_sheet( $sheet, 'async' );
+				}
 			}
 		}
 	}
 
+	/* --------------------------------------------------------------------- *
+	 * 2. RESOLVE
+	 * --------------------------------------------------------------------- */
+
 	/**
-	 * Parse every collected source into normalized, deduped, subset-filtered
-	 * variants.
+	 * Host everything one provider stylesheet provides.
 	 *
-	 * @return array<string,array<string,mixed>> Keyed by variant_key.
+	 * @param string $url    Normalized stylesheet URL.
+	 * @param bool   $scoped Leave out fonts measured as unused on this page.
+	 * @return array{faces:array<string,array<string,string>>,rest:string}|null
+	 *         Its faces and its other rules, or null when the page has to keep
+	 *         the original (not hosted yet, or it can't be fetched).
 	 */
-	private function aggregate(): array {
-		$variants = array();
-		$subsets  = $this->effective_subsets();
+	private function provider_sheet( string $url, bool $scoped = true ): ?array {
+		$memo = $url . '|' . (int) $scoped;
 
-		// Provider CSS URLs → fetch + parse. Google v1 URLs are augmented so the
-		// API actually returns the non-latin subsets the user enabled.
-		foreach ( $this->css_urls as $url => $provider ) {
-			$css = $this->downloader->fetch_css( $this->augment_v1_subsets( $url, $subsets ) );
+		if ( ! array_key_exists( $memo, $this->sheets ) ) {
+			$this->sheets[ $memo ] = $this->resolve_sheet( $url, $scoped );
+		}
 
-			if ( null === $css ) {
+		if ( null === $this->sheets[ $memo ] ) {
+			$this->kept = true;
+		} else {
+			self::$hosted_urls[ $url ] = true;
+		}
+
+		return $this->sheets[ $memo ];
+	}
+
+	/**
+	 * Uncached part of provider_sheet().
+	 *
+	 * @param string $url    Normalized stylesheet URL.
+	 * @param bool   $scoped See provider_sheet().
+	 * @return array{faces:array<string,array<string,string>>,rest:string}|null
+	 */
+	private function resolve_sheet( string $url, bool $scoped ): ?array {
+		// Google v1 URLs are augmented so the API actually returns the non-latin
+		// subsets the user enabled.
+		$css = $this->downloader->fetch_css( $this->augment_v1_subsets( $url, $this->effective_subsets() ) );
+
+		if ( null === $css ) {
+			$this->missing = $this->missing || $this->downloader->cold;
+			return null;
+		}
+
+		$blocks = $this->parser->blocks( $css );
+
+		// A download that was cut off: there may be fonts missing.
+		if ( ! empty( $blocks ) && '}' !== substr( end( $blocks )['full'], -1 ) ) {
+			return null;
+		}
+
+		$faces  = array();
+		$rest   = '';
+		$at     = 0;
+		$ok     = true;
+		$gone   = false;
+		$off    = false;
+
+		foreach ( $this->variants( $blocks, $url ) as $v ) {
+			if ( null === $v ) {
 				continue;
 			}
 
-			$this->collect_variants( $css, $provider, $subsets, $variants, $url );
+			$face = $this->host_face( $v, $scoped );
+
+			if ( is_array( $face ) ) {
+				$faces[ $face['id'] ] = $faces[ $face['id'] ] ?? $face;
+			} elseif ( 'gone' === $face ) {
+				$gone = true; // Browsers can't get this file either; do without it.
+			} elseif ( 'off' === $face ) {
+				$off = true;
+			} else {
+				$ok = false;
+			}
 		}
 
-		// Raw inline @font-face snippets → parse directly.
-		foreach ( $this->raw_blocks as $block ) {
-			$this->collect_variants( $block['css'], $block['provider'], $subsets, $variants, '' );
+		// Nothing usable in it → the original can't do worse.
+		if ( ! $ok || empty( $blocks ) || ( $gone && empty( $faces ) && ! $off ) ) {
+			return null;
 		}
 
-		return $variants;
+		// What's left besides the faces: the class rule of an icon font.
+		foreach ( $blocks as $block ) {
+			$rest .= substr( $css, $at, $block['start'] - $at );
+			$at    = $block['start'] + strlen( $block['full'] );
+		}
+
+		$rest = trim( FontFaceParser::mask_comments( $rest . substr( $css, $at ) ) );
+		$rest = false !== stripos( $rest, '</' ) || empty( $faces ) ? '' : $this->fetcher->absolutize_urls( $rest, $url );
+
+		return array(
+			'faces' => $faces,
+			'rest'  => $rest,
+		);
 	}
 
 	/**
-	 * Parse CSS into variants and merge them into the accumulator.
+	 * Turn @font-face blocks into variants, one per block. Null for a block that
+	 * is not needed: a script the user didn't select, or one without a file.
 	 *
-	 * @param string                            $css       CSS.
-	 * @param string                            $provider  Provider id.
-	 * @param string[]                          $subsets   Allowed subsets.
-	 * @param array<string,array<string,mixed>> $variants  Accumulator (by ref).
-	 * @param string                            $source    Source URL (for provenance).
+	 * @param array<int,array<string,mixed>> $blocks Parsed blocks.
+	 * @param string                         $source URL of the CSS they came from.
+	 * @return array<int,array<string,mixed>|null>
 	 */
-	private function collect_variants( string $css, string $provider, array $subsets, array &$variants, string $source ): void {
-		$blocks       = $this->parser->blocks( $css );
-		$variable_map = $this->parser->variable_families( $blocks );
+	private function variants( array $blocks, string $source ): array {
+		$variable = $this->parser->variable_families( $blocks );
+		$selected = $this->effective_subsets();
+		$out      = array();
+		$has      = array();
+
+		// In a font sliced for Chinese, Japanese or Korean only labelled scripts can
+		// be told apart: a slice of accented letters looks like Vietnamese.
+		$sliced = array();
 
 		foreach ( $blocks as $block ) {
-			$props  = $this->parser->properties( $block['body'] );
-			$family = $props['family'];
-			$src    = $props['src'];
+			$p = $this->parser->properties( $block['body'] );
 
-			if ( '' === $family || '' === $src ) {
+			if ( 0 === strpos( FontFaceParser::subset_key( (string) $block['lead'], $p['unicode_range'], $p['src'] ), 'cjk-' ) ) {
+				$sliced[ strtolower( $p['family'] ) ] = true;
+			}
+		}
+
+		// A cut-down font (only some letters or icons) must never stand in for the
+		// full one, or for another selection.
+		$part = preg_match_all( '/[?&](?:text|icon_names)=[^&]*/', $source, $m ) ? 'part-' . substr( md5( implode( '', $m[0] ) ), 0, 8 ) : '';
+
+		foreach ( $blocks as $i => $block ) {
+			$p         = $this->parser->properties( $block['body'] );
+			$out[ $i ] = null;
+
+			if ( '' === $p['family'] || '' === $p['src'] ) {
 				continue;
 			}
 
-			$src = Providers::normalize_url( $src, $source );
+			$src    = Providers::normalize_url( $p['src'], $source );
+			$family = strtolower( $p['family'] );
+			$lead   = '' === $block['lead'] && isset( $sliced[ $family ] ) ? '0' : (string) $block['lead'];
+			$subset = '' !== $part ? $part : FontFaceParser::subset_key( $lead, $p['unicode_range'], $src );
+			$subset = '' !== $subset ? $subset : 'latin';
 
-			// Subset: prefer the Google /* comment */, else infer from range.
-			$subset = isset( $block['lead'] ) ? $this->clean_subset( $block['lead'] ) : '';
+			$has[ $family ] = ( $has[ $family ] ?? false ) || in_array( $subset, $selected, true );
 
-			if ( '' === $subset ) {
-				$subset = FontFaceParser::subset_from_unicode_range( $props['unicode_range'] );
-			}
-
-			// Filter by the EFFECTIVE subset set (user selection + latin baseline,
-			// computed by the caller). latin/latin-ext are always kept, so enabling
-			// an extra script (e.g. cyrillic) never drops a latin-only font. Unknown
-			// subset ('') is always kept (we can't tell what it is).
-			if ( '' !== $subset && ! in_array( $subset, $subsets, true ) ) {
-				continue;
-			}
-
-			$is_variable = isset( $variable_map[ strtolower( $family ) ] )
-				|| (bool) preg_match( '/\d+\s+\d+/', $props['weight'] );
-
-			$subset_key = '' !== $subset ? $subset : 'latin';
-			$key        = Registry::variant_key( $family, $props['weight'], $props['style'], $subset_key );
-
-			// First write wins; identical variants from multiple sources collapse.
-			if ( isset( $variants[ $key ] ) ) {
-				continue;
-			}
-
-			$variants[ $key ] = array(
-				'family'        => $family,
-				'weight'        => $props['weight'],
-				'style'         => $props['style'],
-				'subset'        => $subset_key,
+			$width     = 'normal' === $p['stretch'] || '100%' === $p['stretch'] ? '' : $this->slug( $p['stretch'] );
+			$out[ $i ] = array(
+				'family'        => $p['family'],
+				'weight'        => $p['weight'],
+				'style'         => $p['style'],
+				'stretch'       => $p['stretch'],
+				'subset'        => $subset,
+				'width'         => '' !== $width ? '-w' . $width : '',
 				'src'           => $src,
-				'unicode_range' => $props['unicode_range'],
-				'is_variable'   => $is_variable,
-				'provider'      => $provider,
+				'unicode_range' => $p['unicode_range'],
+				'is_variable'   => isset( $variable[ $family ] ) || (bool) preg_match( '/\d+\s+\d+/', $p['weight'] ),
+				'provider'      => Providers::id_for( '' !== $source && Providers::is_css_url( $source ) ? $source : $src ),
 				'source'        => $source,
+			);
+		}
+
+		// Drop the scripts the user didn't select — unless the font has none of
+		// the selected ones, when dropping them would lose the font.
+		foreach ( $out as $i => $v ) {
+			if ( null !== $v && ! empty( $has[ strtolower( $v['family'] ) ] )
+				&& in_array( $v['subset'], FontFaceParser::SELECTABLE, true ) && ! in_array( $v['subset'], $selected, true ) ) {
+				$out[ $i ] = null;
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Make one variant available locally.
+	 *
+	 * @param array<string,mixed> $v      Variant.
+	 * @param bool                $scoped Leave it out when measured as unused on this page.
+	 * @return array<string,string>|string The face [id, rule, family, weight, style], or:
+	 *         'off'     switched off by the user, or unused on this page
+	 *         'gone'    the file no longer exists at the provider
+	 *         'failed'  it couldn't be downloaded
+	 *         'missing' not downloaded yet
+	 */
+	private function host_face( array $v, bool $scoped ) {
+		$this->off = $this->off ?? $this->registry->switched_off();
+
+		$family = strtolower( (string) $v['family'] );
+		$off    = isset( $this->off['families'][ $family ] ) || isset( $this->off['faces'][ $family . '|' . $v['weight'] . '|' . $v['style'] ] );
+
+		// An off or unused variant is still registered, so it stays visible and
+		// re-enableable, but never downloaded and never blocks the page.
+		if ( $off || ( $scoped && $this->is_scoped_out( $family ) ) ) {
+			$this->add_row( $v, '', $off );
+			return 'off';
+		}
+
+		$basename = $this->basename_for( $v );
+		$file     = $this->locate_font( $basename );
+
+		if ( null === $file ) {
+			$failure = $this->downloader->font_failure( $v['src'] );
+
+			if ( '' !== $failure ) {
+				$this->add_row( $v, '' );
+				return 'gone' === $failure ? 'gone' : 'failed';
+			}
+
+			if ( ! Downloader::fonts_allowed() || ! $this->within_budget() ) {
+				$this->missing = true;
+				return 'missing';
+			}
+
+			$this->dl_count++;
+			$download = $this->downloader->fetch_font( $v['src'], $basename, $this->storage );
+
+			if ( null === $download ) {
+				$this->add_row( $v, '' );
+				return 'gone' === $this->downloader->font_failure( $v['src'] ) ? 'gone' : 'failed';
+			}
+
+			$file = $download['file'];
+		}
+
+		$this->add_row( $v, $file );
+
+		return array(
+			'id'     => Registry::variant_key( $v['family'], $v['weight'], $v['style'], $v['subset'] . $v['width'] ),
+			'rule'   => $this->build_face_rule( $v, $this->storage->font_url( $file ), (string) Settings::get( 'font_display', 'swap' ) ),
+			'part'   => 0 === strpos( $v['subset'], 'part-' ) ? '1' : '',
+			'family' => $v['family'],
+			'weight' => $v['weight'],
+			'style'  => $v['style'],
+		);
+	}
+
+	/**
+	 * Page scoping: when the route has been measured, drop only the fonts a
+	 * beacon CONFIRMED are loaded-but-unused here (e.g. a theme enqueues a global
+	 * Google-fonts set, but a font only renders on one template). Matched at the
+	 * family level and beacon-confirmed, so a newly declared font is never
+	 * dropped before it's been judged, and the decision can't oscillate (it's
+	 * based on the page's authorial font-family, which holds even after the font
+	 * is scoped out).
+	 *
+	 * @param string $family Lowercased family.
+	 * @return bool
+	 */
+	private function is_scoped_out( string $family ): bool {
+		if ( ! $this->route_measured || ! isset( $this->scope_out[ $family ] ) || ! apply_filters( 'easyfonts_page_scope_fonts', true ) ) {
+			return false;
+		}
+
+		$force = array_map( 'strtolower', array_map( 'strval', (array) apply_filters( 'easyfonts_force_families', array() ) ) );
+
+		return ! in_array( $family, $force, true );
+	}
+
+	/**
+	 * Add resolved faces to the page's stylesheet. First one wins; identical
+	 * variants from several sources collapse.
+	 *
+	 * @param array{faces:array<string,array<string,string>>} $sheet    Resolved faces.
+	 * @param string                                          $detector Detector id.
+	 * @return void
+	 */
+	private function add_sheet( array $sheet, string $detector ): void {
+		$this->faces    += $sheet['faces'];
+		$this->replaced  = true;
+
+		$this->touch( $sheet['faces'] );
+		$this->mark( $detector );
+	}
+
+	/**
+	 * Note faces as present on this page (for preload, fallbacks and usage).
+	 *
+	 * @param array<string,array<string,string>> $faces Faces.
+	 * @return void
+	 */
+	private function touch( array $faces ): void {
+		foreach ( $faces as $f ) {
+			self::$touched[ $f['family'] . '|' . $f['weight'] . '|' . $f['style'] ] = array(
+				'family' => $f['family'],
+				'weight' => $f['weight'],
+				'style'  => $f['style'],
 			);
 		}
 	}
@@ -915,170 +1197,108 @@ class Consolidator {
 	 * --------------------------------------------------------------------- */
 
 	/**
-	 * Register every variant and write one consolidated stylesheet. The file is
-	 * named by its content, so pages sharing fonts share the file.
+	 * Queue the registry row of a variant. The slices of a Japanese or Korean
+	 * font share one row (as do other pieces without a name), so the Fonts screen
+	 * shows a weight, not 120 files.
 	 *
-	 * Registration runs for EVERY variant on every request (idempotent upsert),
-	 * even when the consolidated file already exists — so the hosted-fonts list
-	 * can't drift out of sync with what's actually served. Font binaries are
-	 * downloaded only when missing. Metric extraction is deliberately NOT done
-	 * here; it runs off the page-render path (see MetricsBackfill).
-	 *
-	 * @param array<string,array<string,mixed>> $variants Variants by key.
-	 * @return string|null Local stylesheet URL (cache-busted), or null.
+	 * @param array<string,mixed> $v    Variant.
+	 * @param string              $file Hosted file ('' = none).
+	 * @param bool                $off  Switched off by the user.
+	 * @return void
 	 */
-	private function host( array $variants ): ?string {
-		$display = (string) Settings::get( 'font_display', 'swap' );
-		$subsets = implode( ',', (array) Settings::get( 'subsets', array() ) );
+	private function add_row( array $v, string $file, bool $off = false ): void {
+		$labels = array(
+			'cjk-'  => 'slices',
+			'set-'  => 'other',
+			'part-' => 'partial',
+		);
+		$subset = $v['subset'];
 
-		$disabled = $this->registry->disabled_keys();
-
-		// Page scoping: when the route has been measured, drop only the fonts a
-		// beacon CONFIRMED are loaded-but-unused here (e.g. a theme enqueues a
-		// global Google-fonts set, but a font only renders on one template).
-		// Matched at the family level and beacon-confirmed, so a newly declared
-		// font is never dropped before it's been judged, and the decision can't
-		// oscillate (it's based on the page's authorial font-family, which holds
-		// even after the font is scoped out).
-		//   - family is a confirmed scope-out  -> skip on this page
-		//   - family in the safelist            -> always include
-		//   - everything else (used, or new/unjudged) -> include
-		$scope = $this->route_measured
-			&& (bool) apply_filters( 'easyfonts_page_scope_fonts', true );
-
-		$force = array();
-
-		foreach ( (array) apply_filters( 'easyfonts_force_families', array() ) as $f ) {
-			$force[ strtolower( (string) $f ) ] = true;
+		foreach ( $labels as $prefix => $label ) {
+			$subset = 0 === strpos( $subset, $prefix ) ? $label : $subset;
 		}
 
-		// Decide, per detected variant, whether it is EMITTED on this page.
-		// Skipped variants are still registered below so they stay visible and
-		// re-enableable, and are still hosted by the routes that use them.
-		$emit = array();
+		$subset .= $v['width'];
+		$key     = Registry::variant_key( $v['family'], $v['weight'], $v['style'], $subset );
 
-		foreach ( $variants as $key => $v ) {
-			if ( isset( $disabled[ $key ] ) ) {
+		if ( ! isset( $this->rows[ $key ] ) ) {
+			$this->rows[ $key ] = array( 'subset' => $subset, 'files' => array(), 'is_enabled' => $off ? 0 : 1 ) + $v;
+		}
+
+		if ( '' !== $file ) {
+			$this->rows[ $key ]['files'][ $file ] = true;
+		}
+	}
+
+	/**
+	 * Write the queued registry rows. One batched read; only new rows are
+	 * written, and changed ones when this is a warm — so a normal page view of a
+	 * warm page writes nothing. Metric extraction is deliberately NOT done here;
+	 * it runs off the page-render path (see MetricsBackfill).
+	 *
+	 * @return void
+	 */
+	private function save_rows(): void {
+		$known = $this->registry->existing_map( array_keys( $this->rows ) );
+
+		foreach ( $this->rows as $key => $row ) {
+			$files = array_keys( $row['files'] );
+			$file  = $files[0] ?? '';
+
+			if ( isset( $known[ $key ] ) && ( '' === $file || $known[ $key ] === $file ) && ! ( Downloader::fonts_allowed() && count( $files ) > 1 ) ) {
 				continue;
 			}
 
-			if ( $scope ) {
-				$fam = strtolower( (string) $v['family'] );
-
-				if ( isset( $this->scope_out[ $fam ] ) && ! isset( $force[ $fam ] ) ) {
-					continue;
-				}
-			}
-
-			$emit[ $key ] = true;
-		}
-
-		// The emitted set (+ display + subsets), recorded on each variant row as
-		// its css_file. The stylesheet itself is named by its CONTENT (below).
-		$emit_keys = array_keys( $emit );
-		sort( $emit_keys );
-		$hash = substr( hash( 'sha256', implode( '|', $emit_keys ) . '|' . $display . '|' . $subsets ), 0, 20 );
-		$file = 'css/' . $hash . '.css';
-
-		// M-3: one batched read of the rows we already have for every detected
-		// variant, so registration costs a single SELECT instead of one per
-		// variant. We then only write rows that are new or whose font file
-		// changed — on a warm-cache render that means zero writes.
-		$known = $this->registry->existing_map( array_keys( $variants ) );
-
-		$css    = "/**\n * Auto Generated by EasyFonts\n * @url: https://fluxpress.io\n */\n";
-		$hosted = 0;
-
-		foreach ( $variants as $key => $v ) {
-			$is_emitted = isset( $emit[ $key ] );
-
-			$basename  = $this->basename_for( $v );
-			$font_file = $this->locate_font( $basename );
-			$size      = $font_file ? $this->storage->size( $font_file ) : 0;
-
-			// Only EMITTED variants are required to be hosted on this page. A
-			// disabled or unloaded variant is never downloaded and never blocks
-			// the page (it isn't needed here); it may still be downloaded later
-			// by a route that actually renders it (font binaries are shared).
-			if ( $is_emitted && null === $font_file ) {
-				if ( ! Downloader::fonts_allowed() || ! $this->within_budget() ) {
-					$this->missing = true;
-					continue;
-				}
-
-				$download = $this->downloader->fetch_font( $v['src'], $basename, $this->storage );
-
-				if ( null === $download ) {
-					// Genuine fetch failure — treat as missing so we don't strip
-					// the original source and leave the page without this font.
-					$this->missing = true;
-					continue;
-				}
-
-				$this->dl_count++;
-				$font_file = $download['file'];
-				$size      = $download['size'];
-			}
-
-			// Register the variant, but skip the write when we already have it
-			// with the same font file (the common warm-cache case) — keeps the
-			// hosted-fonts list in sync without N queries on the hot path.
-			$current = $known[ $key ] ?? null;
-
-			if ( null === $current || (string) $current !== (string) $font_file ) {
-				$this->registry->upsert(
-					array(
-						'family'      => $v['family'],
-						'weight'      => $v['weight'],
-						'style'       => $v['style'],
-						'subset'      => $v['subset'],
-						'is_variable' => $v['is_variable'],
-						'provider'    => $v['provider'],
-						'css_file'    => $file,
-						'font_file'   => (string) $font_file,
-						'file_size'   => $size,
-						'source_url'  => $v['source'],
-					)
-				);
-			}
-
-			if ( ! $is_emitted || null === $font_file ) {
+			if ( ! empty( $known[ $key ] ) && ! Downloader::fonts_allowed() ) {
 				continue;
 			}
 
-			$local_url = $this->storage->font_url( $font_file );
-			$css      .= $this->build_face_rule( $v, $local_url, $display );
+			$row['font_file']  = $file;
+			$row['source_url'] = $row['source'];
+			$row['file_size']  = array_sum( array_map( array( $this->storage, 'size' ), $files ) );
 
-			self::$touched[] = array(
-				'family' => $v['family'],
-				'weight' => $v['weight'],
-				'style'  => $v['style'],
-			);
-
-			$hosted++;
+			$this->registry->upsert( $row );
 		}
 
-		if ( 0 === $hosted ) {
-			return null;
+		$this->rows = array();
+	}
+
+	/**
+	 * Write the page's stylesheet. Cut-down fonts go first: of two faces for the
+	 * same characters the last one wins, and that must be the full font.
+	 *
+	 * Named by CONTENT, so pages sharing fonts share the file, and any change to
+	 * what it should contain (a font downloaded again, a CDN switch) gives a new
+	 * name. Older files are left for page-cached HTML that may still link them;
+	 * Storage::gc() removes them later.
+	 *
+	 * @return bool
+	 */
+	private function write_sheet(): bool {
+		$parts = '';
+		$css   = '';
+
+		foreach ( $this->faces as $face ) {
+			if ( '' !== $face['part'] ) {
+				$parts .= $face['rule'];
+			} else {
+				$css .= $face['rule'];
+			}
 		}
 
-		// (2.0.4) Named by CONTENT. Keyed by the emitted set alone, a file written
-		// once outlived any later change to what it should contain (a font
-		// re-downloaded after Purge, a CDN switch) and kept serving stale URLs,
-		// as did the inlined copy cached under its name. Identical content still
-		// shares one file and is never rewritten; older files are left for
-		// page-cached HTML that may still link them (Purge removes them).
+		$css   = "/**\n * Auto Generated by EasyFonts\n * @url: https://fluxpress.io\n */\n" . $parts . $css;
 		$sheet = 'css/' . substr( hash( 'sha256', $css ), 0, 20 ) . '.css';
 
-		if ( ! $this->storage->exists( $sheet ) ) {
-			if ( ! $this->storage->write( $sheet, $css ) ) {
-				return null;
-			}
+		if ( $this->storage->exists( $sheet ) ) {
+			$this->storage->keep( $sheet );
+		} elseif ( ! $this->storage->write( $sheet, $css ) ) {
+			return false;
 		}
 
 		self::$stylesheet_file = $sheet;
+		self::$stylesheet_url  = add_query_arg( 'ver', Settings::buster(), $this->storage->url( $sheet ) );
 
-		return add_query_arg( 'ver', Settings::buster(), $this->storage->url( $sheet ) );
+		return true;
 	}
 
 	/**
@@ -1122,12 +1342,17 @@ class Consolidator {
 		$style   = self::css_token( (string) $v['style'] );
 		$weight  = self::css_token( (string) $v['weight'] );
 		$urange  = self::css_token( (string) $v['unicode_range'] );
+		$stretch = self::css_token( (string) $v['stretch'] );
 
 		$lines   = array();
 		$lines[] = '@font-face {';
 		$lines[] = "  font-family: '" . $family . "';";
 		$lines[] = '  font-style: ' . ( '' !== $style ? $style : 'normal' ) . ';';
 		$lines[] = '  font-weight: ' . ( '' !== $weight ? $weight : '400' ) . ';';
+
+		if ( '' !== $stretch && 'normal' !== $stretch ) {
+			$lines[] = '  font-stretch: ' . $stretch . ';';
+		}
 
 		if ( '' !== $display && 'auto' !== $display ) {
 			$lines[] = '  font-display: ' . self::css_token( $display ) . ';';
@@ -1175,7 +1400,7 @@ class Consolidator {
 	 */
 	private function basename_for( array $v ): string {
 		$slug  = $this->slug( $v['family'] );
-		$parts = array( $slug, $v['style'], $v['subset'] );
+		$parts = array( $slug, $v['style'], $v['subset'] . $v['width'] );
 
 		if ( empty( $v['is_variable'] ) ) {
 			$parts[] = $this->slug( $v['weight'] );
@@ -1205,208 +1430,140 @@ class Consolidator {
 	 * Localise a theme/plugin stylesheet IN PLACE: download provider fonts and
 	 * rewrite their @font-face src to local URLs, and inline any provider
 	 * @import (also localised). Everything else is preserved so the sheet keeps
-	 * its cascade position. Returns the localised CSS, or null if it contained
-	 * no provider fonts.
+	 * its cascade position. Returns the localised CSS, or null if there was
+	 * nothing to localise.
 	 *
 	 * @param string $css      CSS contents.
 	 * @param string $base_url The file's own URL (for absolutising).
 	 * @return string|null
 	 */
 	private function localize_stylesheet( string $css, string $base_url ): ?string {
-		$found     = false;
-		$effective = $this->effective_subsets();
-		$out       = $this->absolutize_urls( $css, $base_url );
+		$css  = $this->fetcher->absolutize_urls( $css, $base_url );
+		$done = false;
 
-		// 1. Provider @import → fetch that CSS, localise its faces, inline it.
-		$imported_out = preg_replace_callback(
-			'/@import\s+(?:url\(\s*)?[\'"]?([^\'")\s]+)[\'"]?\s*\)?\s*;?/i',
-			function ( $m ) use ( &$found, $effective ) {
-				$url = Providers::normalize_url( $m[1] );
+		$out = $this->replace_faces(
+			$css,
+			$base_url,
+			false,
+			function ( $face ) use ( &$done ) {
+				$done = true;
 
-				if ( ! Providers::is_css_url( $url ) ) {
-					return $m[0];
+				if ( null === $face ) {
+					return '';
 				}
 
-				$imported = $this->downloader->fetch_css( $this->augment_v1_subsets( $url, $effective ) );
+				$this->touch( array( $face ) );
 
-				if ( null === $imported ) {
-					return ''; // Drop a dead/blocked provider import.
-				}
-
-				$found = true;
-
-				return $this->localize_faces_in_css( $imported, $url );
-			},
-			$out
+				return rtrim( $face['rule'] );
+			}
 		);
-		$out          = is_string( $imported_out ) ? $imported_out : $out;
 
-		// 2. Provider @font-face already in the file → localise src in place.
-		$out = $this->localize_faces_in_css( $out, $base_url, $found );
+		$out = $this->replace_imports(
+			$out,
+			$base_url,
+			function ( $url ) use ( &$done ) {
+				$sheet = $this->provider_sheet( $url, false );
 
-		return $found ? $out : null;
+				if ( null === $sheet ) {
+					return null;
+				}
+
+				$done = true;
+				$this->touch( $sheet['faces'] );
+
+				return array( implode( '', array_column( $sheet['faces'], 'rule' ) ), $sheet['rest'] );
+			}
+		);
+
+		$this->replaced = $this->replaced || $done;
+
+		return $done ? $out : null;
 	}
 
 	/**
-	 * Rewrite every remote provider @font-face in a CSS string to a locally
-	 * hosted copy: download the binary, register the variant (honouring the
-	 * user's enable/disable + subset choices), and replace the block with a
-	 * clean local @font-face. Non-provider faces are left untouched.
+	 * Replace provider @import statements. What they are replaced with goes
+	 * after the last remaining @import: browsers ignore an @import that follows
+	 * any other rule.
 	 *
-	 * @param string $css    CSS string.
-	 * @param string $source Source URL (for provenance + absolutising).
-	 * @param bool   $found  Set true if any provider face was localised (by ref).
+	 * @param string   $css     CSS.
+	 * @param string   $source  URL of the CSS ('' = the page itself).
+	 * @param callable $resolve fn(string $url): ?array{0:string,1:string} — faces + other rules, or null to keep the @import.
 	 * @return string
 	 */
-	private function localize_faces_in_css( string $css, string $source, bool &$found = false ): string {
-		$blocks = $this->parser->blocks( $css );
+	private function replace_imports( string $css, string $source, callable $resolve ): string {
+		$removed = array();
+		$insert  = '';
 
-		if ( empty( $blocks ) ) {
+		foreach ( $this->parser->imports( $css ) as $import ) {
+			$url = Providers::normalize_url( $import['url'], $source );
+			$new = Providers::is_css_url( $url ) ? $resolve( $url ) : null;
+
+			if ( null === $new ) {
+				continue;
+			}
+
+			$removed[] = $import;
+			$rest      = $new[1];
+
+			// Keep the statement's condition ("print") for the rules it applied to.
+			$condition = trim( (string) preg_replace( '/^@import\s*(?:url\([^)]*\)|"[^"]*"|\'[^\']*\')|;$/i', '', $import['full'] ) );
+
+			if ( '' !== $rest && '' !== $condition && ! preg_match( '/\b(?:layer|supports)\b/i', $condition ) ) {
+				$rest = '@media ' . $condition . "{\n" . $rest . "\n}";
+			}
+
+			$insert .= $new[0] . ( '' !== $rest ? $rest . "\n" : '' );
+		}
+
+		foreach ( array_reverse( $removed ) as $import ) {
+			$css = substr_replace( $css, '', $import['start'], strlen( $import['full'] ) );
+		}
+
+		if ( '' === $insert ) {
 			return $css;
 		}
 
-		$variable_map = $this->parser->variable_families( $blocks );
-		$disabled     = $this->registry->disabled_keys();
-		$display      = (string) Settings::get( 'font_display', 'swap' );
-		$effective    = $this->effective_subsets();
+		$at = FontFaceParser::prologue_end( $css );
 
-		foreach ( $blocks as $block ) {
-			if ( ! $this->parser->is_remote_origin( $block['full'] ) ) {
+		return substr( $css, 0, $at ) . "\n" . $insert . substr( $css, $at );
+	}
+
+	/**
+	 * Replace every remote provider @font-face in a CSS string. Non-provider
+	 * faces are left untouched, as is one that isn't hosted.
+	 *
+	 * @param string   $css     CSS.
+	 * @param string   $source  URL of the CSS ('' = the page itself).
+	 * @param bool     $scoped  Leave out fonts measured as unused on this page.
+	 * @param callable $replace fn(?array $face): string — null = the face isn't needed.
+	 * @return string
+	 */
+	private function replace_faces( string $css, string $source, bool $scoped, callable $replace ): string {
+		$blocks = array_filter(
+			$this->parser->blocks( $css ),
+			function ( $block ) {
+				return $this->parser->is_remote_origin( $block['full'] );
+			}
+		);
+		$edits  = array();
+
+		foreach ( $this->variants( $blocks, $source ) as $i => $v ) {
+			$face = null === $v ? 'off' : $this->host_face( $v, $scoped );
+
+			if ( 'failed' === $face || 'missing' === $face ) {
+				$this->kept = true;
 				continue;
 			}
 
-			$props  = $this->parser->properties( $block['body'] );
-			$family = $props['family'];
-			$src    = $props['src'];
+			$edits[ $i ] = $replace( is_array( $face ) ? $face : null );
+			$this->replaced = true;
+		}
 
-			if ( '' === $family || '' === $src ) {
-				continue;
-			}
-
-			$src    = Providers::normalize_url( $src, $source );
-			$subset = isset( $block['lead'] ) ? $this->clean_subset( $block['lead'] ) : '';
-
-			if ( '' === $subset ) {
-				$subset = FontFaceParser::subset_from_unicode_range( $props['unicode_range'] );
-			}
-
-			// Subset filter (baseline-inclusive). Drop an unselected, non-baseline
-			// subset face from the sheet entirely.
-			if ( '' !== $subset && ! in_array( $subset, $effective, true ) ) {
-				$css = $this->str_replace_once( $block['full'], '', $css );
-				continue;
-			}
-
-			$subset_key  = '' !== $subset ? $subset : 'latin';
-			$is_variable = isset( $variable_map[ strtolower( $family ) ] )
-				|| (bool) preg_match( '/\d+\s+\d+/', $props['weight'] );
-
-			$variant = array(
-				'family'        => $family,
-				'weight'        => $props['weight'],
-				'style'         => $props['style'],
-				'subset'        => $subset_key,
-				'unicode_range' => $props['unicode_range'],
-				'is_variable'   => $is_variable,
-				'provider'      => Providers::id_for( $src ),
-				'source'        => $source,
-			);
-
-			$key = Registry::variant_key( $family, $props['weight'], $props['style'], $subset_key );
-
-			// Disabled variant → register (so it shows in the admin to re-enable)
-			// but remove the face so it doesn't load.
-			if ( isset( $disabled[ $key ] ) ) {
-				$this->register_variant( $variant, '', 0 );
-				$css   = $this->str_replace_once( $block['full'], '', $css );
-				$found = true;
-				continue;
-			}
-
-			$basename  = $this->basename_for( $variant );
-			$font_file = $this->locate_font( $basename );
-			$size      = $font_file ? $this->storage->size( $font_file ) : 0;
-
-			if ( null === $font_file ) {
-				// As in host(): never download on a visitor render, and honour the
-				// warm budget. Mark missing and leave the original @font-face src
-				// in place so the font keeps loading from the provider until warm.
-				if ( ! Downloader::fonts_allowed() || ! $this->within_budget() ) {
-					$this->missing = true;
-					continue;
-				}
-
-				$dl = $this->downloader->fetch_font( $src, $basename, $this->storage );
-
-				if ( null === $dl ) {
-					$this->missing = true;
-					continue; // Leave the original src if the download fails.
-				}
-
-				$this->dl_count++;
-				$font_file = $dl['file'];
-				$size      = $dl['size'];
-			}
-
-			$local_url = $this->storage->font_url( $font_file );
-
-			$this->register_variant( $variant, $font_file, $size );
-
-			$css = $this->str_replace_once( $block['full'], rtrim( $this->build_face_rule( $variant, $local_url, $display ) ), $css );
-
-			self::$touched[] = array(
-				'family' => $family,
-				'weight' => $props['weight'],
-				'style'  => $props['style'],
-			);
-
-			$found = true;
+		foreach ( array_reverse( $edits, true ) as $i => $new ) {
+			$css = substr_replace( $css, $new, $blocks[ $i ]['start'], strlen( $blocks[ $i ]['full'] ) );
 		}
 
 		return $css;
-	}
-
-	/**
-	 * Register (idempotent upsert) one variant.
-	 *
-	 * @param array<string,mixed> $v         Variant.
-	 * @param string              $font_file Cache-relative font file ('' if disabled/none).
-	 * @param int                 $size      File size in bytes.
-	 * @return void
-	 */
-	private function register_variant( array $v, string $font_file, int $size = 0 ): void {
-		$this->registry->upsert(
-			array(
-				'family'      => $v['family'],
-				'weight'      => $v['weight'],
-				'style'       => $v['style'],
-				'subset'      => $v['subset'],
-				'is_variable' => $v['is_variable'],
-				'provider'    => $v['provider'],
-				'css_file'    => '',
-				'font_file'   => $font_file,
-				'file_size'   => $size,
-				'source_url'  => $v['source'] ?? '',
-			)
-		);
-	}
-
-	/**
-	 * Replace only the first occurrence of a substring.
-	 *
-	 * @param string $needle      Needle.
-	 * @param string $replacement Replacement.
-	 * @param string $haystack    Haystack.
-	 * @return string
-	 */
-	private function str_replace_once( string $needle, string $replacement, string $haystack ): string {
-		$pos = strpos( $haystack, $needle );
-
-		if ( false === $pos ) {
-			return $haystack;
-		}
-
-		return substr_replace( $haystack, $replacement, $pos, strlen( $needle ) );
 	}
 
 	/**
@@ -1456,78 +1613,6 @@ class Consolidator {
 		$sep = false === strpos( $url, '?' ) ? '?' : '&';
 
 		return $url . $sep . 'subset=' . implode( ',', $merged );
-	}
-
-	/**
-	 * Absolutize relative url() references against a base URL so a cleaned copy
-	 * served from /uploads/easyfonts/ still resolves theme assets correctly.
-	 *
-	 * @param string $css      CSS.
-	 * @param string $base_url Base URL of the original file.
-	 * @return string
-	 */
-	private function absolutize_urls( string $css, string $base_url ): string {
-		$out = preg_replace_callback(
-			'/url\(\s*([\'"]?)([^\'")]+)\1\s*\)/i',
-			function ( $m ) use ( $base_url ) {
-				$url = trim( $m[2] );
-
-				if ( '' === $url
-					|| 0 === strpos( $url, 'data:' )
-					|| 0 === strpos( $url, '//' )
-					|| 0 === strpos( $url, '/' )
-					|| preg_match( '#^https?://#i', $url ) ) {
-					return $m[0];
-				}
-
-				return "url('" . Providers::normalize_url( $url, $base_url ) . "')";
-			},
-			$css
-		);
-
-		return is_string( $out ) ? $out : $css;
-	}
-
-	/**
-	 * Normalize a subset comment token (e.g. "latin", "[0]" → '').
-	 *
-	 * @param string $lead Raw comment text.
-	 * @return string
-	 */
-	private function clean_subset( string $lead ): string {
-		$lead = strtolower( trim( $lead ) );
-
-		return preg_match( '/^[a-z]+(?:-[a-z]+)?$/', $lead ) ? $lead : '';
-	}
-
-	/**
-	 * Does this CSS reference any provider host? (cheap pre-filter)
-	 *
-	 * @param string $css CSS.
-	 * @return bool
-	 */
-	private function mentions_provider( string $css ): bool {
-		foreach ( Providers::hint_hosts() as $host ) {
-			if ( false !== strpos( $css, $host ) ) {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	/**
-	 * Register a provider CSS URL to fetch.
-	 *
-	 * @param string $url      Normalized URL.
-	 * @param string $detector Detector id ('' if from a nested source).
-	 */
-	private function add_css_url( string $url, string $detector ): void {
-		$this->css_urls[ $url ] = Providers::id_for( $url );
-
-		if ( '' !== $detector ) {
-			$this->mark( $detector );
-		}
 	}
 
 	/**

@@ -65,6 +65,19 @@
 			}
 		}
 
+		// The first font of the stack always counts. One further down ("Latin
+		// font", "Japanese font") counts when the browser loaded it, which it only
+		// does for characters the fonts before it don't have.
+		function noteStack( style, rect ) {
+			var stack = ( style.fontFamily || '' ).split( ',' );
+			for ( var s = 0; s < stack.length; s++ ) {
+				var fam = clean( stack[ s ] );
+				if ( s === 0 || loaded[ fam ] ) {
+					noteRendered( fam, style.fontWeight, style.fontStyle, rect );
+				}
+			}
+		}
+
 		for ( var i = 0; i < max; i++ ) {
 			var el = nodes[ i ];
 
@@ -73,16 +86,16 @@
 
 			var rect = el.getBoundingClientRect();
 			var cs   = getComputedStyle( el );
-			noteRendered( clean( ( cs.fontFamily || '' ).split( ',' )[ 0 ] ), cs.fontWeight, cs.fontStyle, rect );
+			noteStack( cs, rect );
 
 			// Generated content (::before / ::after) can carry its own font.
 			var bef = getComputedStyle( el, '::before' );
 			if ( bef && bef.content && bef.content !== 'none' && bef.content !== 'normal' ) {
-				noteRendered( clean( ( bef.fontFamily || '' ).split( ',' )[ 0 ] ), bef.fontWeight, bef.fontStyle, rect );
+				noteStack( bef, rect );
 			}
 			var aft = getComputedStyle( el, '::after' );
 			if ( aft && aft.content && aft.content !== 'none' && aft.content !== 'normal' ) {
-				noteRendered( clean( ( aft.fontFamily || '' ).split( ',' )[ 0 ] ), aft.fontWeight, aft.fontStyle, rect );
+				noteStack( aft, rect );
 			}
 		}
 

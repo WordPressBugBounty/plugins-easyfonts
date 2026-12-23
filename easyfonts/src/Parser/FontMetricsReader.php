@@ -23,6 +23,12 @@ defined( 'ABSPATH' ) || exit;
 class FontMetricsReader {
 
 	/**
+	 * Lowercase letters and spaces about as often as text has them: what the
+	 * average character width is measured over.
+	 */
+	const SAMPLE = 'aaabcdeeeefghiijklmnnoopqrrssttuvwxyz      ';
+
+	/**
 	 * Detect the container and extract metrics.
 	 *
 	 * @param string $bytes Raw font bytes.
@@ -152,15 +158,17 @@ class FontMetricsReader {
 		$cap      = 0;
 		$x_height = 0;
 
-		// Prefer OS/2 typographic metrics; they're the most consistent across renderers.
 		if ( ! empty( $tables['OS/2'] ) ) {
 			$os2     = $tables['OS/2'];
 			$version = $this->u16( $os2, 0 );
 
-			$x_avg    = $this->s16( $os2, 2 );
-			$ascent   = $this->s16( $os2, 68 );  // sTypoAscender
-			$descent  = $this->s16( $os2, 70 );  // sTypoDescender
-			$line_gap = $this->s16( $os2, 72 );  // sTypoLineGap
+			// Browsers take the line height from here only when the font says so
+			// (USE_TYPO_METRICS), otherwise from hhea below.
+			if ( $this->u16( $os2, 62 ) & 0x80 ) {
+				$ascent   = $this->s16( $os2, 68 );  // sTypoAscender
+				$descent  = $this->s16( $os2, 70 );  // sTypoDescender
+				$line_gap = $this->s16( $os2, 72 );  // sTypoLineGap
+			}
 
 			if ( $version >= 2 && strlen( $os2 ) >= 90 ) {
 				$x_height = $this->s16( $os2, 86 );
@@ -168,7 +176,6 @@ class FontMetricsReader {
 			}
 		}
 
-		// Fall back to hhea for ascent/descent if OS/2 was missing or zeroed.
 		if ( ( 0 === $ascent || 0 === $descent ) && ! empty( $tables['hhea'] ) ) {
 			$hhea     = $tables['hhea'];
 			$ascent   = $this->s16( $hhea, 4 );
@@ -176,7 +183,9 @@ class FontMetricsReader {
 			$line_gap = $this->s16( $hhea, 8 );
 		}
 
-		if ( 0 === $ascent ) {
+		$x_avg = $this->average_width( $tables );
+
+		if ( 0 === $ascent || $x_avg <= 0 ) {
 			return null;
 		}
 
@@ -192,8 +201,69 @@ class FontMetricsReader {
 	}
 
 	/**
-	 * Reference avg-width ratios for common system fallbacks (xAvgCharWidth / unitsPerEm).
-	 * Values are objective font metrics; used only to size the local() fallback.
+	 * Average advance width of the sample text.
+	 *
+	 * @param array<string,string> $tables Tag => bytes.
+	 * @return float 0 when the font lacks a letter or can't be read.
+	 */
+	private function average_width( array $tables ): float {
+		$cmap = $tables['cmap'] ?? '';
+		$hmtx = $tables['hmtx'] ?? '';
+		$many = isset( $tables['hhea'] ) ? $this->u16( $tables['hhea'], 34 ) : 0; // numberOfHMetrics
+
+		// Find a format 4 subtable (every font with Latin letters has one).
+		$map = 0;
+
+		for ( $i = 0, $n = $this->u16( $cmap, 2 ); $i < $n && $i < 64; $i++ ) {
+			$at = $this->u32( $cmap, 8 + 8 * $i );
+
+			if ( $at > 0 && 4 === $this->u16( $cmap, $at ) ) {
+				$map = $at;
+				break;
+			}
+		}
+
+		if ( 0 === $map || 0 === $many ) {
+			return 0;
+		}
+
+		$segments = $this->u16( $cmap, $map + 6 ) >> 1;
+		$total    = 0;
+
+		foreach ( str_split( self::SAMPLE ) as $char ) {
+			$code  = ord( $char );
+			$glyph = 0;
+
+			for ( $s = 0; $s < $segments; $s++ ) {
+				if ( $code > $this->u16( $cmap, $map + 14 + 2 * $s ) ) {
+					continue;
+				}
+
+				$start  = $this->u16( $cmap, $map + 16 + 2 * $segments + 2 * $s );
+				$delta  = $this->u16( $cmap, $map + 16 + 4 * $segments + 2 * $s );
+				$offset = $map + 16 + 6 * $segments + 2 * $s;
+				$range  = $this->u16( $cmap, $offset );
+
+				if ( $code >= $start ) {
+					$glyph = 0 === $range ? $code : $this->u16( $cmap, $offset + $range + 2 * ( $code - $start ) );
+					$glyph = 0 === $glyph ? 0 : ( $glyph + $delta ) & 0xFFFF;
+				}
+				break;
+			}
+
+			if ( 0 === $glyph ) {
+				return 0;
+			}
+
+			$total += $this->u16( $hmtx, 4 * min( $glyph, $many - 1 ) );
+		}
+
+		return $total / strlen( self::SAMPLE );
+	}
+
+	/**
+	 * System fonts to size as fallbacks, with their average width over the same
+	 * sample, per em.
 	 *
 	 * @return array<string,array{stack:string,ratio:float}>
 	 */
@@ -202,17 +272,17 @@ class FontMetricsReader {
 			'sans-serif' => array(
 				'stack' => 'Arial, "Helvetica Neue", Helvetica, sans-serif',
 				'local' => 'Arial',
-				'ratio' => 0.4414, // Arial: 904 / 2048
+				'ratio' => 0.4563, // Arial
 			),
 			'serif'      => array(
 				'stack' => 'Georgia, "Times New Roman", Times, serif',
 				'local' => 'Georgia',
-				'ratio' => 0.4438, // Georgia: 909 / 2048
+				'ratio' => 0.4533, // Georgia
 			),
 			'monospace'  => array(
 				'stack' => '"Courier New", Courier, monospace',
 				'local' => 'Courier New',
-				'ratio' => 0.6024, // Courier New: 1233 / 2048
+				'ratio' => 0.6001, // Courier New
 			),
 		);
 	}

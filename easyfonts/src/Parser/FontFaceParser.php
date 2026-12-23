@@ -18,87 +18,207 @@ defined( 'ABSPATH' ) || exit;
 class FontFaceParser {
 
 	/**
-	 * Extract every @font-face block (full text + inner body) from CSS.
+	 * Scripts the Subsets setting can keep or drop. Chinese, Japanese and Korean
+	 * are not here: providers slice them into ~120 numbered files of which the
+	 * browser fetches only what a page uses, so they are always kept — as is any
+	 * script the setting doesn't offer.
+	 */
+	const SELECTABLE = array( 'arabic', 'bengali', 'cyrillic', 'cyrillic-ext', 'devanagari', 'greek', 'greek-ext', 'gujarati', 'gurmukhi', 'hebrew', 'kannada', 'khmer', 'latin', 'latin-ext', 'malayalam', 'math', 'myanmar', 'oriya', 'sinhala', 'symbols', 'tamil', 'telugu', 'thai', 'tibetan', 'vietnamese' );
+
+	/**
+	 * The CSS with every comment blanked out (same length, so offsets still
+	 * match). Comment markers inside strings and url() are left alone.
 	 *
 	 * @param string $css CSS source.
-	 * @return array<int,array{full:string,body:string}>
+	 * @return string
+	 */
+	public static function mask_comments( string $css ): string {
+		if ( false === strpos( $css, '/*' ) ) {
+			return $css;
+		}
+
+		$out = preg_replace_callback(
+			'#"(?:[^"\\\\]++|\\\\.)*+"|\'(?:[^\'\\\\]++|\\\\.)*+\'|url\(\s*+(?!["\'])[^)]*+\)|/\*[^*]*+(?:\*(?!/)[^*]*+)*+(?:\*/|\z)#is',
+			static function ( $m ) {
+				return '/*' === substr( $m[0], 0, 2 ) ? str_repeat( ' ', strlen( $m[0] ) ) : $m[0];
+			},
+			$css
+		);
+
+		return is_string( $out ) ? $out : $css;
+	}
+
+	/**
+	 * Every @import statement outside comments.
+	 *
+	 * @param string $css CSS source.
+	 * @return array<int,array{full:string,url:string,start:int,url_start:int}>
+	 */
+	public function imports( string $css ): array {
+		$out = array();
+
+		if ( false === stripos( $css, '@import' ) || ! preg_match_all(
+			'/@import\s*(?:url\(\s*(?:"([^"]*)"|\'([^\']*)\'|([^"\')\s][^)\s]*))\s*\)|"([^"]*)"|\'([^\']*)\')[^;{}]*(?:;|$)/i',
+			self::mask_comments( $css ),
+			$found,
+			PREG_SET_ORDER | PREG_OFFSET_CAPTURE
+		) ) {
+			return $out;
+		}
+
+		foreach ( $found as $m ) {
+			for ( $i = 1; $i <= 5; $i++ ) {
+				if ( isset( $m[ $i ] ) && $m[ $i ][1] >= 0 && '' !== $m[ $i ][0] ) {
+					$out[] = array(
+						'full'      => $m[0][0],
+						'url'       => trim( $m[ $i ][0] ),
+						'start'     => (int) $m[0][1],
+						'url_start' => (int) $m[ $i ][1],
+					);
+					break;
+				}
+			}
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Offset where rules may start: past the leading @charset / @import /
+	 * `@layer a, b;` statements, which browsers ignore after any other rule.
+	 *
+	 * @param string $css CSS source.
+	 * @return int
+	 */
+	public static function prologue_end( string $css ): int {
+		if ( ! preg_match( '/\A(?:\s*+@(?:charset|import|layer)\b(?:url\([^)]*+\)|"[^"]*+"|\'[^\']*+\'|[^;{}"\'])*+;)*+/i', self::mask_comments( $css ), $m ) ) {
+			return 0;
+		}
+
+		return strlen( $m[0] );
+	}
+
+	/**
+	 * Extract every @font-face block (full text + inner body) from CSS. Blocks
+	 * inside comments are not rules, so they are skipped.
+	 *
+	 * @param string $css CSS source.
+	 * @return array<int,array{full:string,body:string,lead:string,start:int}>
 	 */
 	public function blocks( string $css ): array {
 		$blocks = array();
+		$mask   = self::mask_comments( $css );
 		$offset = 0;
-		$len    = strlen( $css );
 
-		while ( $offset < $len ) {
-			$at = stripos( $css, '@font-face', $offset );
-
-			if ( false === $at ) {
-				break;
-			}
-
+		while ( false !== ( $at = stripos( $mask, '@font-face', $offset ) ) ) {
 			// Find the opening brace after @font-face.
-			$brace = strpos( $css, '{', $at );
+			$brace = strpos( $mask, '{', $at );
 
 			if ( false === $brace ) {
 				break;
 			}
 
-			// Walk forward tracking depth so nested braces don't end the block early.
-			$depth = 0;
+			// Walk brace to brace so nested braces don't end the block early.
+			$depth = 1;
 			$end   = $brace;
 
-			for ( $i = $brace; $i < $len; $i++ ) {
-				$ch = $css[ $i ];
+			while ( $depth > 0 ) {
+				$end += 1 + strcspn( $mask, '{}', $end + 1 );
 
-				if ( '{' === $ch ) {
-					$depth++;
-				} elseif ( '}' === $ch ) {
-					$depth--;
-
-					if ( 0 === $depth ) {
-						$end = $i;
-						break;
+				if ( ! isset( $mask[ $end ] ) ) {
+					if ( false !== strpos( $mask, '{', $brace + 1 ) ) {
+						return $blocks; // Unbalanced; bail rather than mis-slice.
 					}
+					break; // Only the last "}" is missing; browsers close it themselves.
 				}
-			}
 
-			if ( $depth !== 0 ) {
-				break; // Unbalanced; bail rather than mis-slice.
+				$depth += '{' === $mask[ $end ] ? 1 : -1;
 			}
-
-			$full = substr( $css, $at, ( $end - $at ) + 1 );
-			$body = substr( $css, $brace + 1, ( $end - $brace ) - 1 );
 
 			// Capture an immediately-preceding /* subset */ comment, if any.
-			$lead   = '';
-			$before = substr( $css, 0, $at );
-
-			if ( preg_match( '/\/\*([^*]*)\*\/\s*$/', $before, $cm ) ) {
-				$lead = trim( $cm[1] );
-			}
+			$from   = max( 0, $at - 120 );
+			$before = substr( $css, $from, $at - $from );
+			$lead   = preg_match( '/\/\*([^*]*)\*\/\s*$/', $before, $cm ) ? trim( $cm[1] ) : '';
 
 			$blocks[] = array(
-				'full' => $full,
-				'body' => $body,
-				'lead' => $lead,
+				'full'  => substr( $css, $at, ( $end - $at ) + 1 ),
+				'body'  => substr( $mask, $brace + 1, ( $end - $brace ) - 1 ),
+				'lead'  => $lead,
+				'start' => $at,
 			);
 
-			$offset = $end + 1;
+			$offset = min( $end + 1, strlen( $mask ) );
 		}
 
 		return $blocks;
 	}
 
 	/**
+	 * Does a unicode-range cover Chinese, Japanese or Korean characters?
+	 *
+	 * @param string $range unicode-range value.
+	 * @return bool
+	 */
+	public static function is_cjk_range( string $range ): bool {
+		if ( ! preg_match_all( '/U\+([0-9A-F?]+)/i', $range, $m ) ) {
+			return false;
+		}
+
+		foreach ( $m[1] as $hex ) {
+			$cp = hexdec( str_replace( '?', '0', $hex ) );
+
+			if ( ( $cp >= 0x2E80 && $cp <= 0x9FFF ) || ( $cp >= 0xAC00 && $cp <= 0xD7FF ) || ( $cp >= 0xF900 && $cp <= 0xFAFF ) || ( $cp >= 0xFF01 && $cp <= 0xFFEF ) || ( $cp >= 0x1F200 && $cp <= 0x1F2FF ) || ( $cp >= 0x20000 && $cp <= 0x3FFFF ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Which character set a face covers, as a short stable key.
+	 *
+	 *   'latin', 'cyrillic', …  a named script (comment, else inferred)
+	 *   'cjk-1a2b3c4d'          one numbered slice of a CJK font
+	 *   'set-1a2b3c4d'          a range that matches no known script
+	 *   ''                      no information: the whole font
+	 *
+	 * Slices used to share one key, so ~120 faces collapsed into the first.
+	 *
+	 * @param string $lead  Comment before the block.
+	 * @param string $range unicode-range value.
+	 * @param string $src   Font URL (tells slices apart when there is no range).
+	 * @return string
+	 */
+	public static function subset_key( string $lead, string $range, string $src ): string {
+		$lead = strtolower( trim( $lead ) );
+		$id   = substr( md5( strtoupper( (string) preg_replace( '/\s+/', '', '' !== $range ? $range : $src ) ) ), 0, 8 );
+
+		if ( in_array( $lead, self::SELECTABLE, true ) ) {
+			return $lead;
+		}
+
+		if ( preg_match( '/^(?:\[?\d+\]?|japanese|korean|chinese-[a-z]+)$/', $lead ) || self::is_cjk_range( $range ) ) {
+			return 'cjk-' . $id;
+		}
+
+		$subset = self::subset_from_unicode_range( $range );
+
+		return '' !== $subset || '' === trim( $range ) ? $subset : 'set-' . $id;
+	}
+
+	/**
 	 * Parse a single @font-face body into structured properties.
 	 *
 	 * @param string $body Inner CSS of one @font-face block.
-	 * @return array{family:string,weight:string,style:string,src:string,unicode_range:string,display:string}
+	 * @return array{family:string,weight:string,style:string,stretch:string,src:string,unicode_range:string,display:string}
 	 */
 	public function properties( string $body ): array {
 		return array(
 			'family'        => $this->prop_value( $body, 'font-family', '', true ),
 			'weight'        => $this->prop_value( $body, 'font-weight', '400' ),
 			'style'         => $this->prop_value( $body, 'font-style', 'normal' ),
+			'stretch'       => $this->prop_value( $body, 'font-stretch', '' ),
 			'src'           => $this->first_src_url( $body ),
 			'unicode_range' => $this->prop_value( $body, 'unicode-range', '' ),
 			'display'       => $this->prop_value( $body, 'font-display', '' ),
@@ -159,16 +279,6 @@ class FontFaceParser {
 	}
 
 	/**
-	 * Build a normalized family-name comparator (case/space insensitive).
-	 *
-	 * @param string $family Family name.
-	 * @return string
-	 */
-	public static function normalize_family( string $family ): string {
-		return strtolower( trim( $family, " \t\n\r\0\x0B\"'" ) );
-	}
-
-	/**
 	 * Infer the Google subset from a unicode-range declaration.
 	 *
 	 * Google's per-subset ranges are stable, so signature codepoints identify
@@ -213,10 +323,6 @@ class FontFaceParser {
 			'tibetan'           => array( 'U+0F00-0FFF', 'U+0F00', 'U+0F20-0F29' ),
 			'hebrew'            => array( 'U+0590-05FF', 'U+0591-05F4', 'U+05D0-05EA', 'U+FB1D-FB4F' ),
 			'arabic'            => array( 'U+0600-06FF', 'U+0600', 'U+0750-077F', 'U+0870-088E', 'U+FB50-FDFF', 'U+FE70-FEFF' ),
-			// CJK families ship many numbered ranges; a Hangul signature is the
-			// one reliable named CJK marker. Chinese/Japanese arrive as numbered
-			// subsets ('[0]') which stay unfiltered (kept) by the caller.
-			'korean'            => array( 'U+AC00-D7A3', 'U+1100-11FF', 'U+3130-318F', 'U+A960-A97F', 'U+D7B0-D7FF' ),
 			'latin-ext'         => array( 'U+0100-02AF', 'U+0100-024F', 'U+1E00-1EFF', 'U+0100', 'U+1E00', 'U+2C60-2C7F', 'U+A720-A7FF' ),
 			'latin'             => array( 'U+0000-00FF', 'U+0001-000F', 'U+0131', 'U+0152-0153', 'U+2000-206F' ),
 		);

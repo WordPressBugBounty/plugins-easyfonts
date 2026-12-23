@@ -14,6 +14,10 @@
 
 	function clean( s ) { return ( s || '' ).trim().replace( /^["']|["']$/g, '' ); }
 
+	function esc( s ) {
+		return String( s ).replace( /[&<>"']/g, function ( c ) { return '&#' + c.charCodeAt( 0 ) + ';'; } );
+	}
+
 	function isLocal() {
 		var hosted = {};
 		document.fonts.forEach( function ( f ) {
@@ -89,7 +93,7 @@
 			families.map( function ( f ) {
 				var w = Object.keys( map[ f ].weights ).sort().join( ', ' );
 				var subs = Object.keys( map[ f ].subsets ).sort();
-				return '<li><span class="ef-fam" style="font-family:\'' + f.replace( /'/g, '' ) + '\'">' + f + '</span>' +
+				return '<li><span class="ef-fam" style="font-family:\'' + esc( f.replace( /['\\]/g, '' ) ) + '\'">' + esc( f ) + '</span>' +
 					'<span class="ef-w">' + w + '</span>' +
 					( subs.length ? '<span class="ef-subs">' + subs.join( ' · ' ) + '</span>' : '' ) +
 					( map[ f ].aboveFold ? '<span class="ef-fold">above fold</span>' : '' ) + '</li>';

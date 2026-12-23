@@ -32,10 +32,12 @@ class HtmlProcessor {
 	}
 
 	/**
-	 * Iterate every <link rel="stylesheet">, letting a callback rewrite the href.
+	 * Iterate every <link rel="stylesheet"> — and rel="preload" as="style", which
+	 * pages turn into a stylesheet by script — letting a callback change it.
 	 *
 	 * @param string   $html     HTML.
-	 * @param callable $callback fn(string $href, array $attrs): ?string  — return new href or null to skip.
+	 * @param callable $callback fn(string $href, array $attrs): string|array|null — a new href,
+	 *                           array( 'html' => … ) to replace the whole tag, or null to skip.
 	 * @return array{html:string,changed:bool}
 	 */
 	public function rewrite_stylesheet_links( string $html, callable $callback ): array {
@@ -45,11 +47,13 @@ class HtmlProcessor {
 
 		$processor = new WP_HTML_Tag_Processor( $html );
 		$changed   = false;
+		$replace   = array();
 
 		while ( $processor->next_tag( array( 'tag_name' => 'LINK' ) ) ) {
-			$rel = (string) $processor->get_attribute( 'rel' );
+			$rel     = (string) $processor->get_attribute( 'rel' );
+			$preload = false === stripos( $rel, 'stylesheet' );
 
-			if ( false === stripos( $rel, 'stylesheet' ) ) {
+			if ( $preload && ( false === stripos( $rel, 'preload' ) || 'style' !== strtolower( (string) $processor->get_attribute( 'as' ) ) ) ) {
 				continue;
 			}
 
@@ -60,104 +64,52 @@ class HtmlProcessor {
 			}
 
 			$attrs = array(
-				'id'    => $processor->get_attribute( 'id' ),
-				'media' => $processor->get_attribute( 'media' ),
+				'id'      => $processor->get_attribute( 'id' ),
+				'media'   => $processor->get_attribute( 'media' ),
+				'onload'  => $processor->get_attribute( 'onload' ),
+				'preload' => $preload,
 			);
 
 			$new = $callback( $href, $attrs );
 
-			if ( is_string( $new ) && $new !== $href ) {
+			if ( is_array( $new ) ) {
+				// The tokenizer can't replace a node, so mark it and swap it below.
+				$replace[] = (string) $new['html'];
+				$processor->set_attribute( 'data-easyfonts-replace', (string) ( count( $replace ) - 1 ) );
+				$changed = true;
+			} elseif ( is_string( $new ) && $new !== $href ) {
 				$processor->set_attribute( 'href', $new );
+				// Both described the original file.
+				$processor->remove_attribute( 'integrity' );
+				$processor->remove_attribute( 'crossorigin' );
 				$changed = true;
 			}
 		}
 
-		return array(
-			'html'    => $processor->get_updated_html(),
-			'changed' => $changed,
-		);
-	}
-
-	/**
-	 * Collect all <link rel="stylesheet"> hrefs (read-only).
-	 *
-	 * @param string $html HTML.
-	 * @return string[]
-	 */
-	public function stylesheet_hrefs( string $html ): array {
-		if ( ! $this->api_ready() ) {
-			return array();
-		}
-
-		$processor = new WP_HTML_Tag_Processor( $html );
-		$hrefs     = array();
-
-		while ( $processor->next_tag( array( 'tag_name' => 'LINK' ) ) ) {
-			$rel = (string) $processor->get_attribute( 'rel' );
-
-			if ( false === stripos( $rel, 'stylesheet' ) ) {
-				continue;
-			}
-
-			$href = $processor->get_attribute( 'href' );
-
-			if ( is_string( $href ) && '' !== $href ) {
-				$hrefs[] = $href;
-			}
-		}
-
-		return $hrefs;
-	}
-
-	/**
-	 * Physically remove specific <link> stylesheet tags by exact href.
-	 *
-	 * The tokenizer can't delete nodes, so we mark them inert with the
-	 * tokenizer (reliable matching) and then strip the marked tags by regex.
-	 *
-	 * @param string   $html  HTML.
-	 * @param string[] $hrefs Exact href values to remove.
-	 * @return string
-	 */
-	public function remove_stylesheet_links( string $html, array $hrefs ): string {
-		if ( empty( $hrefs ) ) {
-			return $html;
-		}
-
-		if ( ! $this->api_ready() ) {
-			return $html;
-		}
-
-		$targets   = array_fill_keys( $hrefs, true );
-		$processor = new WP_HTML_Tag_Processor( $html );
-		$hit       = false;
-
-		while ( $processor->next_tag( array( 'tag_name' => 'LINK' ) ) ) {
-			$rel = (string) $processor->get_attribute( 'rel' );
-
-			if ( false === stripos( $rel, 'stylesheet' ) ) {
-				continue;
-			}
-
-			$href = $processor->get_attribute( 'href' );
-
-			if ( is_string( $href ) && isset( $targets[ $href ] ) ) {
-				$processor->set_attribute( 'data-easyfonts-remove', '1' );
-				$hit = true;
-			}
-		}
-
-		if ( ! $hit ) {
-			return $html;
-		}
-
 		$updated = $processor->get_updated_html();
 
-		// Drop any <link …> carrying our marker. If PCRE bails (e.g. backtrack
-		// limit), keep the tokenized HTML rather than blanking the document.
-		$cleaned = preg_replace( '#<link\b[^>]*\bdata-easyfonts-remove=([\'"])1\1[^>]*/?>\s*#i', '', $updated );
+		if ( ! empty( $replace ) ) {
+			// If PCRE bails, keep the tokenized HTML rather than blanking the document.
+			$swapped = preg_replace_callback(
+				'#<link\b(?:[^>"\']++|"[^"]*+"|\'[^\']*+\')*+>\s*#i',
+				static function ( $m ) use ( $replace ) {
+					if ( ! preg_match( '/\sdata-easyfonts-replace="(\d+)"/', $m[0], $n ) ) {
+						return $m[0];
+					}
 
-		return null === $cleaned ? $updated : $cleaned;
+					$html = $replace[ (int) $n[1] ] ?? '';
+
+					return '' === $html ? '' : $html . "\n";
+				},
+				$updated
+			);
+			$updated = is_string( $swapped ) ? $swapped : $updated;
+		}
+
+		return array(
+			'html'    => $updated,
+			'changed' => $changed,
+		);
 	}
 
 	/**
@@ -170,69 +122,144 @@ class HtmlProcessor {
 	public function rewrite_style_blocks( string $html, callable $callback ): array {
 		$changed = false;
 
-		// Linear <style>…</style> scanner — NOT a regex. A regex such as
-		// `(<style\b[^>]*>)(.*?)(</style>)/s` catastrophically backtracks (and on
+		// Not a regex: one that spans <style>…</style> backtracks (and on
 		// PCRE2+JIT can crash the process) over the megabyte-sized inline CSS that
-		// page builders emit, which silently blanked the page. This strpos walk is
-		// O(n) and cannot backtrack or overflow.
+		// page builders emit, which silently blanked the page.
 		$max    = (int) apply_filters( 'easyfonts_max_style_block', 2 * 1024 * 1024 );
 		$out    = '';
 		$offset = 0;
-		$len    = strlen( $html );
 
-		while ( $offset < $len ) {
-			$open = stripos( $html, '<style', $offset );
+		if ( false === stripos( $html, '<style' ) ) {
+			return array( 'html' => $html, 'changed' => false );
+		}
 
-			if ( false === $open ) {
-				$out .= substr( $html, $offset );
-				break;
-			}
+		foreach ( $this->scan( $html )['styles'] as list( $start, $end ) ) {
+			$content = substr( $html, $start, $end - $start );
 
-			// Make sure "<style" is a real tag start (next char ends the name).
-			$boundary = $html[ $open + 6 ] ?? '';
-
-			if ( '' !== $boundary && '>' !== $boundary && '/' !== $boundary && ! ctype_space( $boundary ) ) {
-				$out   .= substr( $html, $offset, ( $open + 6 ) - $offset );
-				$offset = $open + 6;
+			if ( strlen( $content ) > $max ) {
 				continue;
 			}
 
-			$gt = strpos( $html, '>', $open );
+			$new = $callback( $content );
 
-			if ( false === $gt ) {
-				$out .= substr( $html, $offset );
-				break;
+			if ( is_string( $new ) && $new !== $content ) {
+				$changed = true;
+				$out    .= substr( $html, $offset, $start - $offset ) . $new;
+				$offset  = $end;
 			}
-
-			$close = stripos( $html, '</style>', $gt + 1 );
-
-			if ( false === $close ) {
-				$out .= substr( $html, $offset );
-				break;
-			}
-
-			// Copy everything up to this <style>, then the opener verbatim.
-			$out     .= substr( $html, $offset, $open - $offset );
-			$tag_open = substr( $html, $open, ( $gt - $open ) + 1 );
-			$content  = substr( $html, $gt + 1, $close - ( $gt + 1 ) );
-
-			if ( strlen( $content ) <= $max ) {
-				$new = $callback( $content );
-
-				if ( is_string( $new ) && $new !== $content ) {
-					$changed = true;
-					$content = $new;
-				}
-			}
-
-			$out   .= $tag_open . $content . '</style>';
-			$offset = $close + 8;
 		}
+
+		$out .= substr( $html, $offset );
 
 		return array(
 			'html'    => $out,
 			'changed' => $changed,
 		);
+	}
+
+	/**
+	 * Find the page's real <style> contents, </head> and <body>: not the ones
+	 * written inside a comment, script, textarea or attribute value. Walks the
+	 * markup once, tag by tag, the way a browser does.
+	 *
+	 * @param string $html      HTML.
+	 * @param bool   $head_only Stop at </head> or <body>.
+	 * @return array{styles:array<int,array{0:int,1:int}>,head:int|false}
+	 */
+	private function scan( string $html, bool $head_only = false ): array {
+		$found = array( 'styles' => array(), 'head' => false );
+		$lower = strtolower( $html );
+		$len   = strlen( $html );
+		$pos   = 0;
+
+		while ( $pos < $len && false !== ( $lt = strpos( $html, '<', $pos ) ) ) {
+			if ( 0 === substr_compare( $html, '<!--', $lt, 4 ) ) {
+				$end = strpos( $html, '-->', $lt + 2 );
+
+				if ( false === $end ) {
+					break;
+				}
+
+				$pos = $end + 3;
+				continue;
+			}
+
+			$closing = '/' === ( $html[ $lt + 1 ] ?? '' ) ? 1 : 0;
+			$at      = $lt + 1 + $closing;
+
+			if ( ! ctype_alpha( $html[ $at ] ?? '' ) ) {
+				$pos = $lt + 1;
+				continue;
+			}
+
+			$size = strcspn( $html, " \t\r\n\f/>", $at );
+			$name = substr( $lower, $at, $size );
+
+			// The end of the tag: the first ">" that isn't in a quoted value.
+			$gt = $at + $size;
+
+			while ( true ) {
+				$gt += strcspn( $html, '>"\'', $gt );
+
+				if ( $gt >= $len ) {
+					break 2;
+				}
+
+				if ( '>' === $html[ $gt ] ) {
+					break;
+				}
+
+				// A quote opens a value only right after "=".
+				$before = $gt - 1;
+
+				while ( ctype_space( $html[ $before ] ) ) {
+					$before--;
+				}
+
+				$gt = '=' === $html[ $before ] ? strpos( $html, $html[ $gt ], $gt + 1 ) : $gt;
+
+				if ( false === $gt ) {
+					break 2;
+				}
+
+				$gt++;
+			}
+
+			$pos = $gt + 1;
+
+			if ( false === $found['head'] && ( $closing ? 'head' === $name : 'body' === $name ) ) {
+				$found['head'] = $lt;
+			}
+
+			if ( $head_only && false !== $found['head'] ) {
+				break;
+			}
+
+			// These hold text, not tags, up to their own closing tag.
+			if ( ! $closing && in_array( $name, array( 'style', 'script', 'textarea', 'title', 'iframe', 'xmp', 'noembed', 'noframes' ), true ) ) {
+				$end = $pos;
+
+				do {
+					$end = strpos( $lower, '</' . $name, $end );
+
+					if ( false === $end ) {
+						break 2;
+					}
+
+					$end += 2 + $size;
+				} while ( isset( $html[ $end ] ) && false === strpos( " \t\r\n\f/>", $html[ $end ] ) );
+
+				$end -= 2 + $size;
+
+				if ( 'style' === $name ) {
+					$found['styles'][] = array( $pos, $end );
+				}
+
+				$pos = $end;
+			}
+		}
+
+		return $found;
 	}
 
 	/**
@@ -289,19 +316,29 @@ class HtmlProcessor {
 	}
 
 	/**
-	 * Insert a snippet immediately before </head>.
+	 * Insert a snippet at the end of the head: before </head>, or — both tags are
+	 * optional in HTML — before <body>, or else at the first tag that can't be in
+	 * a head.
 	 *
 	 * @param string $html    HTML.
 	 * @param string $snippet Snippet.
 	 * @return string
 	 */
 	public function before_head_close( string $html, string $snippet ): string {
-		$pos = stripos( $html, '</head>' );
+		$pos = $this->scan( $html, true )['head'];
+
+		if ( false === $pos && preg_match(
+			'#\A(?:\s++|<!--.*?-->|<!doctype[^>]*+>|</?(?:html|head|meta|link|base)\b(?:[^>"\']++|"[^"]*+"|\'[^\']*+\')*+>|<(title|style|script|noscript|template)\b[^>]*+>.*?</\1\s*+>)*+#is',
+			$html,
+			$m
+		) ) {
+			$pos = strlen( $m[0] );
+		}
 
 		if ( false === $pos ) {
 			return $html;
 		}
 
-		return substr_replace( $html, $snippet . "\n</head>", $pos, 7 );
+		return substr_replace( $html, $snippet . "\n", $pos, 0 );
 	}
 }

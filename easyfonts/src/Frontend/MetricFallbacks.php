@@ -5,15 +5,20 @@
  * For every hosted family with extracted metrics, generates a fallback
  * @font-face that aliases a local system font but overrides its metrics
  * (size-adjust, ascent/descent/line-gap-override) so it occupies the same space
- * as the web font — eliminating layout shift during swap.
+ * as the web font — eliminating layout shift during swap. The new name is then
+ * added to the font stacks in the page's CSS, right after the web fonts.
  *
  * @package EasyFonts
  */
 
 namespace EasyFonts\Frontend;
 
+use EasyFonts\Detect\Providers;
+use EasyFonts\Detect\StylesheetFetcher;
 use EasyFonts\Fonts\Registry;
+use EasyFonts\Fonts\Storage;
 use EasyFonts\Parser\FontMetricsReader;
+use EasyFonts\Settings;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -35,20 +40,20 @@ class MetricFallbacks {
 	}
 
 	/**
-	 * Build the fallback stylesheet for all families touched this request.
+	 * Build the fallback faces for all families touched this request.
 	 *
-	 * @param array<int,array{family:string,weight:string,style:string}> $touched Touched fonts.
-	 * @return string CSS (may be empty).
+	 * @param array<int|string,array{family:string,weight:string,style:string}> $touched Touched fonts.
+	 * @return array<string,string> Family => its fallback @font-face.
 	 */
-	public function build_for( array $touched ): string {
+	public function build_for( array $touched ): array {
 		$seen = array();
-		$css  = '';
+		$out  = array();
 
 		foreach ( $touched as $item ) {
 			$family = $item['family'];
 			$key    = strtolower( $family );
 
-			if ( isset( $seen[ $key ] ) ) {
+			if ( isset( $seen[ $key ] ) || self::is_icon_font( $family ) ) {
 				continue;
 			}
 
@@ -63,18 +68,130 @@ class MetricFallbacks {
 			$face = $this->build_face( $family, $metrics );
 
 			if ( '' !== $face ) {
-				$css .= $face;
+				$out[ $family ] = $face;
 			}
 		}
 
-		return $css;
+		return $out;
+	}
+
+	/**
+	 * Icon fonts have no text to stand in for.
+	 *
+	 * @param string $family Family.
+	 * @return bool
+	 */
+	public static function is_icon_font( string $family ): bool {
+		return (bool) preg_match( '/\b(?:icons?|symbols|emoji)\b/i', $family );
+	}
+
+	/**
+	 * Add the fallback names to the font stacks of a page: in its <style> blocks
+	 * and in the site's own stylesheets, which are served as a copy from then on.
+	 *
+	 * @param string   $html     HTML.
+	 * @param string[] $families Families that have a fallback face.
+	 * @param string[] $web      Every web font on the page.
+	 * @return string
+	 */
+	public function apply( string $html, array $families, array $web ): string {
+		$processor = new HtmlProcessor();
+		$fetcher   = new StylesheetFetcher();
+		$storage   = new Storage();
+		$stack     = implode( '|', $families ) . '|' . implode( '|', $web );
+
+		$html = $processor->rewrite_style_blocks(
+			$html,
+			static function ( $css ) use ( $families, $web ) {
+				return self::add_to_stacks( $css, $families, $web );
+			}
+		)['html'];
+
+		return $processor->rewrite_stylesheet_links(
+			$html,
+			static function ( $href, $attrs ) use ( $families, $web, $fetcher, $storage, $stack ) {
+				$print = $fetcher->fingerprint( $href );
+
+				if ( '' === $print || ! empty( $attrs['preload'] ) || false !== strpos( $href, 'wp-includes' ) ) {
+					return null;
+				}
+
+				// Named by what goes in, so an unchanged file costs one look at the disk.
+				$file = 'css/fb-' . substr( hash( 'sha256', EASYFONTS_VERSION . '|' . $href . '|' . $print . '|' . $stack ), 0, 18 ) . '.css';
+
+				if ( $storage->exists( $file ) ) {
+					$storage->keep( $file );
+				} else {
+					$css = (string) $fetcher->read_local( $href );
+					$new = self::add_to_stacks( $css, $families, $web );
+
+					if ( $new === $css || ! $storage->write( $file, $fetcher->absolutize_urls( $new, Providers::normalize_url( $href ) ) ) ) {
+						return null;
+					}
+				}
+
+				return add_query_arg( 'ver', Settings::buster(), $storage->url( $file ) );
+			}
+		)['html'];
+	}
+
+	/**
+	 * Add fallback names to the font stacks in a piece of CSS. A name goes behind
+	 * the last web font of its stack: before another one it would take over the
+	 * characters that font is there for.
+	 *
+	 * @param string   $css      CSS.
+	 * @param string[] $families Families that have a fallback face.
+	 * @param string[] $web      Every web font on the page.
+	 * @return string
+	 */
+	public static function add_to_stacks( string $css, array $families, array $web ): string {
+		$name = static function ( $family ) {
+			return str_replace( '\\ ', '\\s+', preg_quote( (string) $family, '/' ) );
+		};
+
+		$any = implode( '|', array_map( $name, $families ) );
+
+		if ( '' === $any || ! preg_match( '/' . $any . '/i', $css ) ) {
+			return $css;
+		}
+
+		$all  = implode( '|', array_map( $name, array_unique( array_merge( $families, $web ) ) ) );
+		$item = '(["\']?)(' . $all . ')\1(?=\s*(?:,|!|$))';
+		$list = '/(?:^|,)\s*' . $item . '/i';
+		// In the font shorthand the first name follows the size.
+		$font = '/(?:^|,\s*|[\d.][\w%.\/\-]*\s+|\)\s*|\b(?:small|medium|large|smaller|larger)\s+)' . $item . '/i';
+		$keys = array_change_key_case( array_combine( $families, $families ) );
+
+		$out = preg_replace_callback(
+			'/@font-face\s*\{[^}]*+(?:\}|\z)|\/\*[^*]*+(?:\*(?!\/)[^*]*+)*+\*\/|(?<![\w-])(font-family|font|--[\w-]*font[\w-]*)(\s*:\s*)([^;{}]++)/i',
+			static function ( $m ) use ( $list, $font, $keys ) {
+				if ( ! isset( $m[3] ) || false !== stripos( $m[3], ' Fallback' )
+					|| ! preg_match_all( 'font' === strtolower( $m[1] ) ? $font : $list, $m[3], $found, PREG_SET_ORDER | PREG_OFFSET_CAPTURE ) ) {
+					return $m[0];
+				}
+
+				$add = '';
+
+				foreach ( $found as $f ) {
+					$key  = strtolower( (string) preg_replace( '/\s+/', ' ', $f[2][0] ) );
+					$add .= '' === $add && isset( $keys[ $key ] ) ? ',"' . self::css_safe( $keys[ $key ] ) . ' Fallback"' : '';
+				}
+
+				$last = end( $found );
+
+				return $m[1] . $m[2] . substr_replace( $m[3], $add, $last[0][1] + strlen( $last[0][0] ), 0 );
+			},
+			$css
+		);
+
+		return is_string( $out ) ? $out : $css;
 	}
 
 	/**
 	 * Compute the override values and emit a fallback @font-face + nothing else.
-	 * The fallback family is named "<Family> Fallback"; we also append it to the
-	 * original family via a small @font-face alias is not possible, so callers
-	 * should rely on the generated stack. Here we emit the override face only.
+	 * The fallback family is named "<Family> Fallback"; add_to_stacks() puts it to
+	 * use.
 	 *
 	 * @param string                    $family  Family.
 	 * @param array<string,float|int>   $metrics Web-font metrics.

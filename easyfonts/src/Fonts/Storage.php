@@ -173,13 +173,39 @@ class Storage {
 	}
 
 	/**
-	 * Does a cache file exist?
+	 * Is a current copy of this file in the cache? Files from before the last
+	 * "Empty cache" don't count: they only stay for cached pages (see purge()).
 	 *
 	 * @param string $filename Filename.
 	 * @return bool
 	 */
 	public function exists( string $filename ): bool {
-		return is_file( $this->path( $filename ) );
+		$path = $this->path( $filename );
+
+		return is_file( $path ) && (int) filemtime( $path ) >= self::purged_at();
+	}
+
+	/**
+	 * When the cache was last emptied (0 = never).
+	 *
+	 * @return int
+	 */
+	private static function purged_at(): int {
+		return (int) get_option( 'easyfonts_purged_at', 0 );
+	}
+
+	/**
+	 * Mark a stylesheet as still in use, at most once a day, so gc() keeps it.
+	 *
+	 * @param string $filename Filename.
+	 * @return void
+	 */
+	public function keep( string $filename ): void {
+		$path = $this->path( $filename );
+
+		if ( (int) @filemtime( $path ) < time() - DAY_IN_SECONDS ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			@touch( $path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors, WordPress.WP.AlternativeFunctions
+		}
 	}
 
 	/**
@@ -241,34 +267,56 @@ class Storage {
 		}
 
 		$bytes = 0;
+		$since = self::purged_at();
 		$iter  = new \RecursiveIteratorIterator(
 			new \RecursiveDirectoryIterator( EASYFONTS_CACHE_DIR, \FilesystemIterator::SKIP_DOTS )
 		);
 
 		foreach ( $iter as $file ) {
-			$bytes += $file->getSize();
+			if ( $file->getMTime() >= $since ) {
+				$bytes += $file->getSize();
+			}
 		}
 
 		return $bytes;
 	}
 
 	/**
-	 * Remove every cached file.
+	 * Empty the cache. Everything is downloaded and built again, but the old
+	 * files stay on disk until gc() removes them: pages held by a page cache or
+	 * CDN still link to them, and would lose their fonts.
 	 */
 	public function purge(): void {
+		update_option( 'easyfonts_purged_at', time(), true );
+		clearstatcache();
+	}
+
+	/**
+	 * Remove files nothing links to any more: those from before the last
+	 * "Empty cache", and stylesheets no page has used, once $days old.
+	 *
+	 * @param int $days Days to keep them for cached pages.
+	 * @return void
+	 */
+	public function gc( int $days = 30 ): void {
 		if ( ! is_dir( EASYFONTS_CACHE_DIR ) ) {
 			return;
 		}
 
-		$iter = new \RecursiveIteratorIterator(
-			new \RecursiveDirectoryIterator( EASYFONTS_CACHE_DIR, \FilesystemIterator::SKIP_DOTS ),
-			\RecursiveIteratorIterator::CHILD_FIRST
+		$limit  = time() - max( 1, $days ) * DAY_IN_SECONDS;
+		$purged = self::purged_at();
+		$iter   = new \RecursiveIteratorIterator(
+			new \RecursiveDirectoryIterator( EASYFONTS_CACHE_DIR, \FilesystemIterator::SKIP_DOTS )
 		);
 
-		// phpcs:disable WordPress.WP.AlternativeFunctions
 		foreach ( $iter as $file ) {
-			$file->isDir() ? @rmdir( $file->getRealPath() ) : @unlink( $file->getRealPath() );
+			$ext   = strtolower( $file->getExtension() );
+			$mtime = $file->getMTime();
+			$stale = $mtime < $purged ? $purged < $limit : ( 'css' === $ext && $mtime < $limit );
+
+			if ( $stale && 'html' !== $ext ) {
+				@unlink( $file->getPathname() ); // phpcs:ignore WordPress.PHP.NoSilencedErrors, WordPress.WP.AlternativeFunctions
+			}
 		}
-		// phpcs:enable WordPress.WP.AlternativeFunctions
 	}
 }

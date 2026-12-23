@@ -2,9 +2,9 @@
 Contributors: easywpstuff, uzairwp
 Tags: google fonts, host google fonts locally, gdpr, core web vitals, font optimization
 Requires at least: 6.4
-Tested up to: 7.1.3
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.0.4
+Stable tag: 2.0.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -30,7 +30,7 @@ Unlike basic font plugins, EasyFonts doesn't just self-host blindly. It **measur
 * **Smart preloading** — Auto-preloads the above-the-fold fonts that matter (capped, so you never over-preload), boosting LCP.
 * **font-display control** — Force `font-display: swap` (or block, fallback, optional, auto) on every face to fix "Ensure text remains visible during webfont load."
 * **Per-family & per-weight control** — Toggle Load and Preload for any family or individual weight; disable fonts you don't use.
-* **Subset trimming** — Keep only the character sets you need (Latin, Cyrillic, Greek, Vietnamese, Arabic, Devanagari, CJK and more) to cut font weight.
+* **Subset trimming** — Keep only the character sets you need (Latin, Cyrillic, Greek, Vietnamese, Arabic, Devanagari and more) to cut font weight. Chinese, Japanese and Korean fonts are always kept whole.
 * **Zero-CLS fallbacks** — Reads each font's real metrics and generates size-matched fallback faces (`size-adjust`, `ascent-override`) to eliminate layout shift while fonts load.
 * **Async / JS-injected font blocking** — Optionally catches Google Fonts injected by JavaScript at runtime and self-hosts them too (handles fonts most plugins miss).
 * **Clean resource hints** — Strips now-useless `preconnect`, `dns-prefetch`, and `preload` tags pointing at Google's servers.
@@ -118,6 +118,16 @@ Yes. It finds font stylesheets across your whole page — themes, plugins, and b
 
 == Changelog ==
 
+= 2.0.5 =
+* New: zero-CLS fallbacks now take effect. The size-matched stand-in is added to the font stacks in your theme's CSS, so text no longer jumps when the web font arrives.
+* New: compatible with WordPress 7.2. New sites keep the character sets of their own language, not only Latin.
+* Fixed: Chinese, Japanese and Korean fonts keep every character, icon fonts (Material Icons, Material Symbols) keep showing icons, and `text=` fonts work.
+* Fixed: fonts no longer go back to Google or disappear when you switch off the only font on a page, or when one Google stylesheet can't be loaded.
+* Fixed: usage measurements were not saved on MySQL 8.0.19 and newer. Pages with non-Latin addresses, WordPress in a subfolder and second fonts in a stack are now measured too, and old measurements expire.
+* Fixed: theme CSS with `@import`, pages without a `</head>` tag, scripts next to the Web Font Loader, and links with `integrity` are handled correctly. Styles and tags written inside scripts, comments or text fields are left alone.
+* Fixed: Empty cache no longer breaks fonts on cached pages, "All on" follows the search filter, and Excluded URLs accept full and non-Latin addresses.
+* Changed: visitors never wait for Google. Fonts are fetched in the background, and script-added fonts are blocked only once the page has a local copy.
+* Security: public requests can no longer fill the database, change which fonts a page loads, or queue addresses. Server-side requests to internal addresses are refused, also through redirects, and font names are escaped in the X-ray panel.
 
 = 2.0.4 =
 * Fixed: browser console warning "…was preloaded using link preload but not used…". After a settings change, the preloaded fonts and the font stylesheet could point at two different versions of the same font file, so each preloaded font was downloaded twice and the preload was wasted. Every link to a font now carries the same version, taken from the font file itself.
@@ -184,6 +194,9 @@ Yes. It finds font stylesheets across your whole page — themes, plugins, and b
 * Improved: resource-hint cleanup and duplicate @font-face removal.
 
 == Upgrade Notice ==
+
+= 2.0.5 =
+Fixes missing characters in Asian fonts, broken icon fonts, fonts returning to Google, and measurements on MySQL 8. Includes security hardening. Clear your page cache after updating.
 
 = 2.0.4 =
 Fixes the "preloaded but not used" console warning and the beacon 403 on page-cached sites, and preloads only the fonts a page really shows. Clear your page cache after updating.

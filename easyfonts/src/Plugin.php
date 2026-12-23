@@ -10,6 +10,7 @@ namespace EasyFonts;
 use EasyFonts\Admin\AdminPage;
 use EasyFonts\Admin\RestApi;
 use EasyFonts\Database\Migrator;
+use EasyFonts\Fonts\Storage;
 use EasyFonts\Fonts\UsageTracker;
 use EasyFonts\Frontend\Beacon;
 use EasyFonts\Frontend\OutputBuffer;
@@ -115,6 +116,7 @@ class Plugin {
 		$max = (int) apply_filters( 'easyfonts_gc_max_usage_rows', 5000 );
 
 		$tracker->gc( $days, $max );
+		( new Storage() )->gc( $days );
 
 		/**
 		 * Fires on the weekly Easy Fonts cleanup.
